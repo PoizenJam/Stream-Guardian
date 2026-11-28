@@ -10,12 +10,13 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import QCoreApplication
+from PyQt6.QtWidgets import QApplication
 
 from config_manager import ConfigManager
 from bitrate_engine import BitrateEngine, StreamState
 
-_app = QCoreApplication.instance() or QCoreApplication([])
+# QApplication, not QCoreApplication: some test modules build widgets
+_app = QApplication.instance() or QApplication([])
 
 
 class FakeOBS:
@@ -61,6 +62,8 @@ class QuietEngine(BitrateEngine):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         self.webhooks = []
+        from bitrate_engine import WebhookGate
+        self.webhook_gate = WebhookGate()  # fresh flood limit per test engine
 
     def _send_webhook(self, message):
         self.webhooks.append(message)
@@ -132,7 +135,7 @@ class TestSceneMode(EngineTestBase):
         self.assertEqual(self.eng.state, StreamState.LOW_BITRATE)
         self.feed(3000, 5)
         self.assertEqual(self.eng.state, StreamState.LOW_BITRATE)
-        self.assertEqual(sum("COOLDOWN" in m for m in self.log), 1)
+        self.assertEqual(sum("Cooldown" in m for m in self.log), 1)
         self.feed(3000, 5)                     # cooldown over: transitions on the first allowed sample
         self.assertEqual(self.eng.state, StreamState.NORMAL)
 
@@ -425,7 +428,7 @@ class TestMultiStream(unittest.TestCase):
 
     def test_log_lines_are_prefixed_with_stream_name(self):
         self.step(self.b, 500)
-        self.assertTrue(any(m.startswith("[Cam 2] TRANSITION") for m in self.log))
+        self.assertTrue(any(m.startswith("[Cam 2] Stream bitrate low") or m.startswith("[Cam 2] Stream disconnected") for m in self.log))
 
 
 class TestPerSceneTargetsAndIntegrations(EngineTestBase):
@@ -465,3 +468,57 @@ class TestPerSceneTargetsAndIntegrations(EngineTestBase):
             self.cfg.set("notifications", "webhook_low_bitrate_msg", "{stream} low at {bitrate}")
         self.feed(500, 4)
         self.assertEqual(self.eng.webhooks, ["Main low at 500"])
+
+
+class TestAlerts(EngineTestBase):
+    def setUp(self):
+        super().setUp()
+        with self.cfg.batch():
+            self.cfg.set("notifications", "webhook_enabled", True)
+            self.cfg.set("notifications", "webhook_url", "https://example.invalid/hook")
+            self.cfg.set("notifications", "webhook_low_bitrate_msg", "shared low")
+            self.cfg.set("notifications", "webhook_recovery_msg", "shared ok")
+
+    def test_per_stream_message_overrides_shared(self):
+        self.cfg.set("alerts", "webhook_low_bitrate_msg", "{stream} own low")
+        self.feed(500, 4)
+        self.feed(3000, 15)
+        self.assertEqual(self.eng.webhooks, ["Main own low", "shared ok"])
+
+    def test_per_stream_sound_overrides_shared(self):
+        import tempfile as tf
+        shared = tf.NamedTemporaryFile(suffix=".wav", delete=False); shared.close()
+        own = tf.NamedTemporaryFile(suffix=".wav", delete=False); own.close()
+        try:
+            with self.cfg.batch():
+                self.cfg.set("notifications", "audio_alerts", True)
+                self.cfg.set("notifications", "audio_low_bitrate", shared.name)
+                self.cfg.set("notifications", "audio_recovery", shared.name)
+                self.cfg.set("alerts", "audio_low_bitrate", own.name)
+            played = []
+            self.eng.play_audio.connect(lambda path, vol: played.append(path))
+            self.feed(500, 4)
+            self.feed(3000, 15)
+            self.assertEqual(played, [own.name, shared.name])
+        finally:
+            os.unlink(shared.name)
+            os.unlink(own.name)
+
+    def test_flood_limit_and_skipped_count(self):
+        from bitrate_engine import WebhookGate
+        gate = WebhookGate()
+        t0 = 10_000.0
+        self.assertEqual(gate.admit("a", 2, t0), "a")
+        self.assertEqual(gate.admit("b", 2, t0 + 1), "b")
+        self.assertIsNone(gate.admit("c", 2, t0 + 2))
+        self.assertIsNone(gate.admit("d", 2, t0 + 3))
+        self.assertEqual(gate.admit("e", 2, t0 + 601), "e (2 earlier alerts not sent: flood limit)")
+        self.assertEqual(gate.admit("f", 0, t0 + 602), "f")  # 0 = unlimited
+
+    def test_engine_respects_flood_limit(self):
+        self.cfg.set("notifications", "webhook_max_per_10min", 1)
+        self.cfg.set("thresholds", "cooldown_s", 0)
+        self.feed(500, 4)       # low -> sent
+        self.feed(3000, 6)      # recovery -> skipped
+        self.assertEqual(self.eng.webhooks, ["shared low"])
+        self.assertTrue(any("flood limit" in m for m in self.log))

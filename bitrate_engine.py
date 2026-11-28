@@ -5,8 +5,8 @@ and triggers scene switches / source visibility toggles via OBS client.
 Includes webhook notification dispatch; audio alerts are requested through
 the play_audio signal and played by the GUI thread.
 
-Threading (v1.2.0): MainWindow moves this object to its own QThread, so OBS
-requests made here can no longer freeze the window. Everything the GUI asks
+Threading: MainWindow moves this object to the engine QThread, so OBS
+requests made here can't freeze the window. Everything the GUI asks
 of the engine goes through the @pyqtSlot methods below via queued signals;
 the GUI reads engine data only from the stats_updated payload.
 """
@@ -30,11 +30,48 @@ from scene_arbiter import SceneArbiter, SEVERITY
 # Simulated outages end on their own after this long, in case End Test is forgotten
 TEST_MODE_MAX_S = 120
 
+WEBHOOK_WINDOW_S = 600
+
+
+class WebhookGate:
+    """Flood limit for webhook posts, shared by every stream (they usually
+    post to the same channel). At most `limit` posts per 10 minutes; skipped
+    alerts are counted and mentioned in the next post that goes out."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._sent = deque()
+        self._suppressed = 0
+
+    def admit(self, message: str, limit: int, now: float = None):
+        """The message to send (possibly with a skipped-count note), or None."""
+        now = time.time() if now is None else now
+        with self._lock:
+            while self._sent and now - self._sent[0] >= WEBHOOK_WINDOW_S:
+                self._sent.popleft()
+            if limit and len(self._sent) >= limit:
+                self._suppressed += 1
+                return None
+            self._sent.append(now)
+            if self._suppressed:
+                n, self._suppressed = self._suppressed, 0
+                message += f" ({n} earlier alert{'s' if n != 1 else ''} not sent: flood limit)"
+            return message
+
+
+WEBHOOK_GATE = WebhookGate()
+
 
 class StreamState(Enum):
     NORMAL = auto()
     LOW_BITRATE = auto()
     DISCONNECTED = auto()
+
+
+# Log wording for states and the state keys used in config
+STATE_LOG = {StreamState.NORMAL: "back to normal", StreamState.LOW_BITRATE: "bitrate low",
+             StreamState.DISCONNECTED: "disconnected"}
+KEY_WORDS = {"low_bitrate": "low bitrate", "disconnect": "disconnect"}
 
 
 def format_duration(seconds: float) -> str:
@@ -52,7 +89,7 @@ class BitrateEngine(QObject):
     """Core bitrate analysis, scene-switching / source toggling, alerts."""
 
     state_changed = pyqtSignal(str, str)  # new_state, old_state
-    stats_updated = pyqtSignal(dict)  # {current, average, ..., "graph": [(t, kbps)], "link": {...}}
+    stats_updated = pyqtSignal(dict)  # {current, average, ..., "graph": [(t, kbps, state, test)], "link": {...}}
     scene_switch_triggered = pyqtSignal(str, str)  # new_scene, reason
     source_toggle_triggered = pyqtSignal(str, str, bool, str)  # scene, source, visible, reason
     log_entry = pyqtSignal(str)  # log message
@@ -67,6 +104,7 @@ class BitrateEngine(QObject):
         self.cfg = config_manager
         self.obs = obs_client
         self.stream_id = getattr(config_manager, "id", "main")
+        self.webhook_gate = WEBHOOK_GATE
         # Set True by the main window when more than one stream is monitored
         self.prefix_logs = False
         if arbiter is None:
@@ -76,7 +114,7 @@ class BitrateEngine(QObject):
 
         # Rolling data
         self._history = deque()  # (timestamp, bitrate_kbps)
-        self._graph_history = deque()  # full graph history
+        self._graph_history = deque()  # (time, kbps, state name, is test)
         # Matches the dashboard Graph Window maximum (600 s)
         self._max_graph_seconds = 600
 
@@ -88,7 +126,6 @@ class BitrateEngine(QObject):
 
         # State machine
         self._state = StreamState.NORMAL
-        self._state_enter_time = time.time()
         self._last_switch_time = 0.0
         self._grace_start = 0.0
         self._in_grace = False
@@ -127,6 +164,16 @@ class BitrateEngine(QObject):
         # to True so we don't trigger a false disconnect before the first
         # poll arrives.
         self._stream_online = True
+        # Before the stream has been live once (pre-show), an offline stream
+        # is "waiting", not disconnected: no OBS action, alert or drop
+        self._ever_online = False
+        self._waiting_logged = False
+
+        # OBS stream output, for "only protect while OBS is streaming"
+        self._obs_streaming = bool(getattr(obs_client, "is_streaming", False))
+        self._idle_logged = ""
+        # True while this stream's protection shows its backup feed's scene
+        self._using_backup = False
 
         # Logging
         self._log_file = None
@@ -199,6 +246,8 @@ class BitrateEngine(QObject):
         """Dispatch audio and webhook notifications for a state transition.
         Tests play the sounds (so they can be checked) but never send webhooks,
         so a rehearsal doesn't alert a Discord channel."""
+        if self.is_backup_feed and not test:
+            return  # a standby feed's ups and downs aren't alerts
         audio_enabled = self.cfg.get("notifications", "audio_alerts")
         webhook_enabled = self.cfg.get("notifications", "webhook_enabled") and not test
 
@@ -210,10 +259,25 @@ class BitrateEngine(QObject):
         }
         audio_key, msg_key = keys[new_state]
         if audio_enabled:
-            self._play_audio(self.cfg.get("notifications", audio_key))
+            # This stream's own sound if set, else the shared one
+            self._play_audio(self._alert_value(audio_key))
         if webhook_enabled:
-            msg = self.cfg.get("notifications", msg_key)
-            self._send_webhook(msg.replace("{bitrate}", bitrate_str).replace("{stream}", self.stream_name))
+            msg = self._alert_value(msg_key)
+            msg = msg.replace("{bitrate}", bitrate_str).replace("{stream}", self.stream_name)
+            limit = int(self.cfg.get("notifications", "webhook_max_per_10min") or 0)
+            admitted = self.webhook_gate.admit(msg, limit)
+            if admitted is None:
+                self._log_once(f"Webhook skipped: more than {limit} alerts in 10 minutes (flood limit)")
+            else:
+                self._send_webhook(admitted)
+
+    def _alert_value(self, key: str) -> str:
+        """Per-stream alert override (blank = use the shared setting)."""
+        try:
+            own = self.cfg.get("alerts", key)
+        except (KeyError, TypeError):
+            own = ""
+        return own or self.cfg.get("notifications", key)
 
     # --- Properties (thread-safe enough for tests and post-shutdown reads) ---
 
@@ -224,10 +288,6 @@ class BitrateEngine(QObject):
     @property
     def graph_data(self):
         return list(self._graph_history)
-
-    @property
-    def override(self) -> bool:
-        return self._override
 
     @property
     def test_state(self):
@@ -252,8 +312,8 @@ class BitrateEngine(QObject):
     @pyqtSlot()
     def reset_session(self):
         """Reset session statistics only. The state machine and any pending
-        scene/source restores are kept; clearing them mid-outage left OBS
-        stuck on the BRB scene."""
+        scene/source restores are kept, so resetting mid-outage can't leave
+        OBS stuck on the BRB scene."""
         self.log_summary()
         self._reset_session_stats()
         self._history.clear()
@@ -281,7 +341,8 @@ class BitrateEngine(QObject):
             self._test_state = target
             self._test_until = now + TEST_MODE_MAX_S
             self._log(
-                f"TEST: simulating {target.name} (ends automatically after {TEST_MODE_MAX_S}s)"
+                f"Test: simulating {'low bitrate' if kind == 'low' else 'a disconnect'} "
+                f"(ends automatically after {TEST_MODE_MAX_S}s)"
             )
             if self._state != target:
                 self._transition_to(target, now, self._last_avg, test=True)
@@ -293,7 +354,7 @@ class BitrateEngine(QObject):
         if self._test_state is None:
             return
         self._test_state = None
-        self._log(f"TEST: {how}, returning to normal")
+        self._log(f"Test {how}, returning to normal")
         if self._state != StreamState.NORMAL:
             self._transition_to(StreamState.NORMAL, now, self._last_avg, test=True)
         self._in_grace = False
@@ -309,7 +370,6 @@ class BitrateEngine(QObject):
 
         # Update history
         self._history.append((now, total_kbps))
-        self._graph_history.append((now, total_kbps))
 
         # Trim history to averaging window
         window_s = self.cfg.get("thresholds", "averaging_window_s")
@@ -349,11 +409,32 @@ class BitrateEngine(QObject):
         if self._test_state is not None and now >= self._test_until:
             self._end_test(now, f"timed out after {TEST_MODE_MAX_S}s")
 
+        waiting = self.waiting
+        if waiting and not self._waiting_logged:
+            self._waiting_logged = True
+            self._log("Waiting for the stream to go live before protecting it")
+        idle = "waiting" if waiting else self._obs_idle()
+        if idle == "obs_not_streaming":
+            if self._idle_logged != idle:
+                self._log("OBS isn't streaming: protection paused until it starts")
+            if self._state != StreamState.NORMAL and self._test_state is None:
+                self._stand_down(now)
+        elif self._idle_logged == "obs_not_streaming":
+            self._log("OBS is streaming: protection is active")
+        self._idle_logged = idle
+
         # Run state machine unless manual override or a test is active
         if not self._override:
-            if self._test_state is None:
+            if self._test_state is None and not idle:
                 self._evaluate_thresholds(avg, now)
             self._reconcile(now)
+
+        self.arbiter.feed_health[self.stream_id] = (
+            self._ever_online and self._stream_online and self._state == StreamState.NORMAL
+            and self._test_state is None)
+
+        # Recorded after evaluation so the point carries the state it caused
+        self._graph_history.append((now, total_kbps, self._state.name, self._test_state is not None))
 
         stats = {
             "current_kbps": total_kbps,
@@ -362,6 +443,9 @@ class BitrateEngine(QObject):
             "average_kbps": avg,
             "std_kbps": std,
             "state": self._state.name,
+            "waiting": waiting,
+            "idle": idle,
+            "backup_feed": self.is_backup_feed,
             "test": self._test_state.name if self._test_state else "",
             "session_avg_kbps": session_avg,
             "session_peak_kbps": self._peak_bitrate,
@@ -388,6 +472,12 @@ class BitrateEngine(QObject):
         Used by the false-positive-aware disconnect logic; every backend
         (Oryx, MediaMTX, generic) emits it."""
         online = bool(online)
+        if online and not self._ever_online:
+            self._ever_online = True
+            if self._waiting_logged:
+                # Session stats start with the show, not with the pre-show wait
+                self._reset_session_stats()
+                self._log("Stream is live: protection is active")
         if online and not self._stream_online:
             # Publisher just came back: drop the offline zeros from the
             # averaging window, otherwise recovery detours through LOW_BITRATE
@@ -396,11 +486,73 @@ class BitrateEngine(QObject):
             self._link_history.clear()
         self._stream_online = online
 
+    @pyqtSlot(bool)
+    def set_obs_streaming(self, active: bool):
+        """Connected to OBSClient.streaming_changed."""
+        self._obs_streaming = bool(active)
+
+    def _obs_idle(self) -> str:
+        if self._test_state is None and self.cfg.get("obs", "only_while_streaming") \
+                and not self._obs_streaming:
+            return "obs_not_streaming"
+        return ""
+
+    def _stand_down(self, now: float):
+        """OBS stopped streaming mid-outage: undo protection without alerts.
+        The outage ends here for the session stats."""
+        self._accumulate_time(now)
+        if self._outage_start is not None:
+            self._longest_outage = max(self._longest_outage, now - self._outage_start)
+            self._outage_start = None
+        old = self._state
+        self._state = StreamState.NORMAL
+        self._in_grace = False
+        self._in_recovery = False
+        self._action_applied = True
+        self._restore_all()
+        self.state_changed.emit(StreamState.NORMAL.name, old.name)
+
+    # --- Backup feed ---
+
+    def _all_streams(self) -> list:
+        return getattr(self.cfg, "root", self.cfg).streams()
+
+    def _stream_name_of(self, sid: str) -> str:
+        return next((s.get("name", sid) for s in self._all_streams() if s.get("id") == sid), sid)
+
+    @property
+    def is_backup_feed(self) -> bool:
+        """Another stream uses this one as its backup: it only monitors."""
+        return any(s.get("id") != self.stream_id
+                   and (s.get("scenes") or {}).get("backup_stream") == self.stream_id
+                   for s in self._all_streams())
+
+    def _backup_scene_now(self, state: StreamState) -> str:
+        """The backup scene to show for this state, or "" (no backup set up,
+        not wanted for this state, or the backup isn't healthy right now)."""
+        sid = self.cfg.get("scenes", "backup_stream")
+        scene = self.cfg.get("scenes", "backup_scene")
+        if not sid or not scene or sid == self.stream_id:
+            return ""
+        if state == StreamState.LOW_BITRATE and not self.cfg.get("scenes", "backup_on_low"):
+            return ""
+        if state == StreamState.NORMAL:
+            return ""
+        return scene if self.arbiter.feed_health.get(sid) else ""
+
+    @property
+    def waiting(self) -> bool:
+        """True until the ingest server first reports the stream live, when
+        the stream's "wait for the stream to go live" setting is on."""
+        return (not self._ever_online and self._test_state is None
+                and bool(self.cfg.get("thresholds", "wait_for_first_publish")))
+
     @pyqtSlot(dict)
     def set_link_stats(self, stats: dict):
         """Connected to ingest_client.link_stats. stats is either
         {"available": False} or per-poll deltas:
-        {"available": True, "received": n, "lost": n, "dropped": n, "rtt_ms": x}."""
+        {"available": True, "received": n, "lost": n, "dropped": n, "rtt_ms": x,
+        "loss_known": bool} (loss_known False: the server reports RTT only)."""
         if not stats.get("available"):
             self._link_available = False
             self._link_history.clear()
@@ -412,34 +564,45 @@ class BitrateEngine(QObject):
             max(int(stats.get("lost", 0)), 0),
             max(int(stats.get("dropped", 0)), 0),
             float(stats.get("rtt_ms", 0.0)),
+            bool(stats.get("loss_known", True)),
         ))
 
     def _summarize_link(self) -> dict:
         """Loss and drop percentages over the averaging window, latest RTT."""
         if not self._link_available or not self._link_history:
             return {"available": False}
-        received = sum(h[1] for h in self._link_history)
-        lost = sum(h[2] for h in self._link_history)
-        dropped = sum(h[3] for h in self._link_history)
+        known = [h for h in self._link_history if h[5]]
+        rtt = self._link_history[-1][4]
+        if not known:
+            return {"available": True, "loss_pct": None, "drop_pct": None, "rtt_ms": rtt}
+        received = sum(h[1] for h in known)
+        lost = sum(h[2] for h in known)
+        dropped = sum(h[3] for h in known)
         total = received + lost
         return {
             "available": True,
             "loss_pct": (lost / total * 100.0) if total else 0.0,
             "drop_pct": (dropped / total * 100.0) if total else 0.0,
-            "rtt_ms": self._link_history[-1][4],
+            "rtt_ms": rtt,
         }
 
-    def _link_problem(self) -> str:
-        """Reason text if SRT link quality crosses a configured limit, else ""."""
+    def _link_problem(self, for_disconnect: bool = False) -> str:
+        """Reason text if SRT link quality crosses a configured limit, else "".
+        for_disconnect checks the round-trip time that counts as disconnected."""
         link = self._link_summary
         if not link.get("available"):
             return ""
+        if for_disconnect:
+            limit = self.cfg.get("thresholds", "max_rtt_disconnect_ms") or 0
+            if limit > 0 and link["rtt_ms"] > limit:
+                return f"round-trip time {link['rtt_ms']:.0f} ms, disconnect limit {limit} ms"
+            return ""
         max_loss = self.cfg.get("thresholds", "max_packet_loss_pct")
         max_rtt = self.cfg.get("thresholds", "max_rtt_ms")
-        if max_loss > 0 and link["loss_pct"] > max_loss:
-            return f"packet loss {link['loss_pct']:.1f}% > {max_loss}%"
+        if max_loss > 0 and link["loss_pct"] is not None and link["loss_pct"] > max_loss:
+            return f"packet loss {link['loss_pct']:.1f}%, limit {max_loss}%"
         if max_rtt > 0 and link["rtt_ms"] > max_rtt:
-            return f"RTT {link['rtt_ms']:.0f} ms > {max_rtt} ms"
+            return f"round-trip time {link['rtt_ms']:.0f} ms, limit {max_rtt} ms"
         return ""
 
     def _target_state(self, avg_kbps: float) -> StreamState:
@@ -471,7 +634,7 @@ class BitrateEngine(QObject):
         else:
             disconnected = avg_kbps < disc_thresh
 
-        if disconnected:
+        if disconnected or self._link_problem(for_disconnect=True):
             return StreamState.DISCONNECTED
         if self._link_problem():
             return StreamState.LOW_BITRATE
@@ -558,8 +721,8 @@ class BitrateEngine(QObject):
         if since_last < cooldown_s and not escalation and not test:
             # Stable text so _log_once prints it once per blocked transition
             self._log_once(
-                f"COOLDOWN: transition to {new_state.name} held until the "
-                f"{cooldown_s}s cooldown since the last switch ends"
+                f"Cooldown: waiting {cooldown_s}s since the last switch before "
+                f"acting on '{STATE_LOG[new_state]}'"
             )
             return False
 
@@ -567,10 +730,11 @@ class BitrateEngine(QObject):
         reason = ""
         if not test and new_state == StreamState.LOW_BITRATE:
             reason = self._link_problem()
+        elif not test and new_state == StreamState.DISCONNECTED:
+            reason = self._link_problem(for_disconnect=True)
         self._log(
-            f"{'TEST ' if test else ''}TRANSITION: {old_state.name} -> {new_state.name}, "
-            f"scene='{self.obs.current_scene}', avg={avg_kbps:.0f} kbps"
-            + (f", {reason}" if reason else "")
+            f"{'Test: ' if test else ''}Stream {STATE_LOG[new_state]} "
+            f"(average {avg_kbps:.0f} kbps" + (f", {reason}" if reason else "") + ")"
         )
 
         # Session bookkeeping (real transitions only)
@@ -586,12 +750,12 @@ class BitrateEngine(QObject):
         self._pending_event = f"{'TEST ' if test else ''}{old_state.name}->{new_state.name}"
 
         self._state = new_state
-        self._state_enter_time = now
         if not test:
             self._last_switch_time = now
 
         if new_state == StreamState.NORMAL:
             self._action_applied = True
+            self._using_backup = False
             self._restore_all()
         else:
             if old_state != StreamState.NORMAL:
@@ -642,6 +806,11 @@ class BitrateEngine(QObject):
         if self._state != StreamState.NORMAL:
             if not self._action_applied:
                 self._apply_protection(now)
+            elif bool(self._backup_scene_now(self._state)) != self._using_backup \
+                    and not self.is_backup_feed:
+                name = self._stream_name_of(self.cfg.get("scenes", "backup_stream"))
+                self._log(f"Backup feed '{name}' is {'healthy' if not self._using_backup else 'no longer healthy'}")
+                self._apply_protection(now)
         elif self.arbiter.holds(self.stream_id) or self._source_restore:
             self._last_action_attempt = now
             self._restore_all()
@@ -650,8 +819,13 @@ class BitrateEngine(QObject):
         self._last_action_attempt = now
         key = self._state_key(self._state)
 
+        if self.is_backup_feed:
+            # A standby feed dropping is not an on-air problem
+            self._action_applied = True
+            return
+
         if not self.obs.is_connected:
-            self._log_once(f"OBS not connected: {key} action will run when OBS reconnects")
+            self._log_once(f"OBS not connected: the {KEY_WORDS[key]} action will run when it reconnects")
             return
 
         current = self.obs.current_scene
@@ -660,9 +834,21 @@ class BitrateEngine(QObject):
         # arbiter has switched away, moving between protection scenes is fine.
         if current in whitelist and not self.arbiter.active:
             self._log_once(
-                f"Scene '{current}' is whitelisted: {key} action held until the scene changes"
+                f"Scene '{current}' is whitelisted: the {KEY_WORDS[key]} action waits until you change scenes"
             )
             return
+
+        backup_scene = self._backup_scene_now(self._state)
+        if backup_scene:
+            # The backup is healthy: show it instead of the protection action
+            self._undo_source_toggle(self._state.name)
+            ok = self._execute_backup_switch(key, backup_scene)
+            self._using_backup = ok
+            self._action_applied = ok
+            if ok:
+                self._last_once_msg = ""
+            return
+        self._using_backup = False
 
         mode = self.cfg.get("scenes", f"{key}_mode")
         if mode == "source":
@@ -694,23 +880,37 @@ class BitrateEngine(QObject):
         reason = "Low bitrate" if state_key == "low_bitrate" else "Disconnect"
 
         if not target_scene:
-            self._log_once(f"SWITCH SKIPPED: no target scene configured for {state_key}")
+            self._log_once(f"No {KEY_WORDS[state_key]} scene is set, so nothing was switched (Settings > Protection)")
             return True
 
         before = self.obs.current_scene
         label = f"{self.stream_name}: {reason}" if self.prefix_logs else reason
         if not self.arbiter.request(self.stream_id, target_scene, SEVERITY[state_key], label):
-            self._log_once(f"SWITCH FAILED: could not switch to '{target_scene}' (will retry)")
+            self._log_once(f"Could not switch OBS to scene '{target_scene}'; retrying")
             return False
 
         now_on = self.obs.current_scene
         if now_on == target_scene and before != target_scene:
             self.scene_switch_triggered.emit(target_scene, reason)
-            self._log(f"Scene -> '{target_scene}': {reason}")
+            self._log(f"Switched OBS to scene '{target_scene}'")
         elif now_on == target_scene:
-            self._log(f"SWITCH SKIPPED: already on '{target_scene}'")
+            self._log(f"OBS is already on scene '{target_scene}'")
         else:
-            self._log(f"Scene '{target_scene}' requested; '{now_on}' stays (a more severe stream outage)")
+            self._log(f"Kept scene '{now_on}' instead of '{target_scene}': another stream has a worse problem")
+        return True
+
+    def _execute_backup_switch(self, state_key: str, scene: str) -> bool:
+        backup_name = self._stream_name_of(self.cfg.get("scenes", "backup_stream"))
+        label = f"{self.stream_name}: backup feed {backup_name}"
+        before = self.obs.current_scene
+        if not self.arbiter.request(self.stream_id, scene, SEVERITY[state_key], label):
+            self._log_once(f"Could not switch OBS to backup scene '{scene}'; retrying")
+            return False
+        if self.obs.current_scene == scene and before != scene:
+            self._log(f"Switched OBS to backup scene '{scene}' (backup feed '{backup_name}' is healthy)")
+        elif self.obs.current_scene != scene:
+            self._log(f"Kept scene '{self.obs.current_scene}' instead of backup scene '{scene}': "
+                      "another stream has a worse problem")
         return True
 
     def _execute_source_toggle(self, state_key: str) -> bool:
@@ -722,25 +922,24 @@ class BitrateEngine(QObject):
         state_name = "LOW_BITRATE" if state_key == "low_bitrate" else "DISCONNECTED"
 
         if not scene or not source:
-            self._log_once(f"Source visibility not configured for {state_key}")
+            self._log_once(f"No {KEY_WORDS[state_key]} source is set, so nothing was changed (Settings > Protection)")
             return True
 
         current_vis = self.obs.get_source_visibility(scene, source)
         if current_vis is None:
-            self._log_once(f"Source '{source}' not found in scene '{scene}' (will retry)")
+            self._log_once(f"Source '{source}' not found in scene '{scene}'; retrying")
             return False
 
         target_vis = (action == "show")
         # Keep the first recorded original so a retry doesn't save our own change
         self._source_restore.setdefault(state_name, (scene, source, current_vis))
 
-        verb = "Show" if target_vis else "Hide"
         if not self.obs.set_source_visibility(scene, source, target_vis):
-            self._log_once(f"Failed: {verb} '{source}' in '{scene}' (will retry)")
+            self._log_once(f"Could not {'show' if target_vis else 'hide'} '{source}' in scene '{scene}'; retrying")
             return False
 
         self.source_toggle_triggered.emit(scene, source, target_vis, state_name)
-        self._log(f"Source toggle: {verb} '{source}' in '{scene}'")
+        self._log(f"{'Showed' if target_vis else 'Hid'} source '{source}' in scene '{scene}'")
         return True
 
     def _restore_all(self):
@@ -765,8 +964,8 @@ class BitrateEngine(QObject):
             del self._source_restore[state_name]
             if original_vis is not None:
                 self._log(
-                    f"Source restored: '{source}' in '{scene}' -> "
-                    f"{'visible' if original_vis else 'hidden'}"
+                    f"Restored source '{source}' in scene '{scene}' "
+                    f"({'visible' if original_vis else 'hidden'})"
                 )
 
 
@@ -803,7 +1002,7 @@ class BitrateEngine(QObject):
         if self._csv_writer:
             dt = datetime.fromtimestamp(ts).isoformat()
             link = self._link_summary
-            loss = f"{link['loss_pct']:.2f}" if link.get("available") else ""
+            loss = f"{link['loss_pct']:.2f}" if link.get("available") and link.get("loss_pct") is not None else ""
             rtt = f"{link['rtt_ms']:.0f}" if link.get("available") else ""
             self._csv_writer.writerow([dt, f"{bitrate:.1f}", f"{avg:.1f}", state, event, loss, rtt])
             self._log_file.flush()

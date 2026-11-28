@@ -25,6 +25,6 @@ if errorlevel 1 (
 echo.
 echo ========================================
 echo  Build complete!
-echo  Output: dist\StreamGuardian.exe
+echo  Output: dist\StreamGuardian\StreamGuardian.exe (keep the whole folder)
 echo ========================================
 pause

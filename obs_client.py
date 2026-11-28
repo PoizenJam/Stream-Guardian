@@ -9,12 +9,12 @@ response, so two threads using it at once can read each other's replies.
 Every request therefore goes through _req(), which holds an RLock for the
 whole send/receive.
 
-Events (v1.2.0): a second websocket (obsws-python EventClient, its own
-thread) delivers CurrentProgramSceneChanged and scene list changes the moment
-they happen, so a manual scene change during an outage is seen immediately.
-The request connection is then only polled every KEEPALIVE_POLL_S as a health
-check. If the event connection can't be opened, the 1-second polling of
-v1.1.0 is used instead.
+Events: a second websocket (obsws-python EventClient, its own thread)
+delivers CurrentProgramSceneChanged and scene list changes the moment they
+happen, so a manual scene change during an outage is seen immediately. The
+request connection is then only polled every KEEPALIVE_POLL_S as a health
+check. If the event connection can't be opened, the scene is polled every
+second instead.
 """
 import threading
 
@@ -42,8 +42,8 @@ class OBSClient(QThread):
     scene_changed = pyqtSignal(str)  # scene_name
     scene_list_updated = pyqtSignal(list)  # [scene_names]
     transition_list_updated = pyqtSignal(list)  # [transition_names]
-    source_items_updated = pyqtSignal(str, list)  # scene_name, [(id, name, visible)]
     error = pyqtSignal(str)
+    streaming_changed = pyqtSignal(bool)  # OBS stream output on/off
 
     def __init__(self, config_manager, parent=None):
         super().__init__(parent)
@@ -64,6 +64,7 @@ class OBSClient(QThread):
         self._events = None
         self._scene_list_dirty = False
         self._obs_exiting = False
+        self._streaming = False
 
     @property
     def is_connected(self):
@@ -72,6 +73,24 @@ class OBSClient(QThread):
     @property
     def current_scene(self):
         return self._current_scene
+
+    @property
+    def is_streaming(self):
+        return self._streaming
+
+    def _set_streaming(self, active: bool):
+        if active != self._streaming:
+            self._streaming = active
+            self.streaming_changed.emit(active)
+
+    def _poll_streaming(self):
+        try:
+            resp = self._req("get_stream_status")
+            self._set_streaming(bool(getattr(resp, "output_active", False)))
+        except ConnectionError:
+            raise
+        except Exception:
+            pass  # older OBS or a refused request: keep the last known state
 
     @property
     def scenes(self):
@@ -131,12 +150,13 @@ class OBSClient(QThread):
             self._refresh_scene_list(force_emit=True)
             self._refresh_transitions()
             self._poll_current_scene()
+            self._poll_streaming()
 
         except Exception as e:
             with self._lock:
                 self._connected = False
                 self._ws = None
-            self.connected.emit(False, f"OBS: {str(e)[:80]}")
+            self.connected.emit(False, str(e) or type(e).__name__)
 
     # --- Event connection ---
 
@@ -164,6 +184,12 @@ class OBSClient(QThread):
         def on_scene_name_changed(data):
             client._scene_list_dirty = True
 
+        def on_stream_state_changed(data):
+            try:
+                client._set_streaming(bool(getattr(data, "output_active", False)))
+            except Exception:
+                pass
+
         def on_exit_started(data):
             # OBS is closing; the poll thread drops the connection (never call
             # EventClient.disconnect from its own thread: it joins itself)
@@ -172,11 +198,11 @@ class OBSClient(QThread):
         try:
             ev = obs.EventClient(
                 host=host, port=port, password=password if password else None,
-                timeout=REQUEST_TIMEOUT_S, subs=Subs.GENERAL | Subs.SCENES,
+                timeout=REQUEST_TIMEOUT_S, subs=Subs.GENERAL | Subs.SCENES | Subs.OUTPUTS,
             )
             ev.callback.register([
                 on_current_program_scene_changed, on_scene_created, on_scene_removed,
-                on_scene_name_changed, on_exit_started,
+                on_scene_name_changed, on_exit_started, on_stream_state_changed,
             ])
             self._events = ev
             return True
@@ -229,6 +255,7 @@ class OBSClient(QThread):
                 pass
         if was_connected:
             self.connected.emit(False, reason)
+            self._set_streaming(False)
 
     def _req(self, method: str, *args):
         """Run one ReqClient call under the lock.
@@ -258,6 +285,8 @@ class OBSClient(QThread):
             return
         try:
             self._poll_current_scene()
+            # Also with events: a missed StreamStateChanged then costs at most one keepalive
+            self._poll_streaming()
             if self._scene_list_dirty:
                 self._scene_list_dirty = False
                 self._polls_since_scene_refresh = 0
@@ -310,7 +339,7 @@ class OBSClient(QThread):
         """Switch OBS to a scene, using the custom transition if configured.
 
         The user's own transition is put back once the switch has finished,
-        so auto-switches no longer permanently change it.
+        so an auto-switch doesn't change it permanently.
         """
         if not self._connected:
             self.error.emit(f"Scene switch to '{scene_name}' failed: not connected to OBS")
@@ -443,15 +472,6 @@ class OBSClient(QThread):
             return False, f"{e} (needs OBS 30.2+ recording in Hybrid MP4)"
         except Exception as e:
             return False, str(e)
-
-    def refresh(self):
-        """Force refresh scene and transition lists."""
-        if self._connected:
-            try:
-                self._refresh_scene_list(force_emit=True)
-            except ConnectionError:
-                return
-            self._refresh_transitions()
 
     def stop(self):
         self._running = False

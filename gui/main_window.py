@@ -1,7 +1,7 @@
 """
 Main window: ties together all components with tabs, menus, system tray, and global hotkey.
 
-Stream Guardian 2.0 runs one IngestPoller (own thread) and one BitrateEngine
+Runs one IngestPoller (own thread) and one BitrateEngine
 per configured stream. All engines live on a single engine thread and share
 one SceneArbiter, so scene switches from different streams can't conflict.
 The window only talks to engines through queued signals (EngineControl) and
@@ -9,18 +9,22 @@ reads their data from the stats_updated payload.
 """
 import sys
 import os
+import json
 import threading
 import webbrowser
 
+import time
+
 from PyQt6.QtWidgets import (
     QMainWindow, QTabWidget, QApplication, QSystemTrayIcon,
-    QMenu, QMenuBar, QStatusBar, QMessageBox,
+    QMenu, QStatusBar, QMessageBox, QLabel,
 )
-from PyQt6.QtCore import Qt, QTimer, QThread, QUrl, QObject, pyqtSignal
-from PyQt6.QtGui import QAction, QIcon, QPixmap, QPainter, QColor
+
+from PyQt6.QtCore import Qt, QTimer, QThread, QUrl, QObject, QByteArray, pyqtSignal
+from PyQt6.QtGui import QAction, QIcon, QPixmap, QPainter, QColor, QDesktopServices
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 
-from config_manager import ConfigManager, APP_NAME, APP_INTERNAL_NAME, APP_VERSION
+from config_manager import ConfigManager, APP_NAME, APP_VERSION
 from ingest_client import IngestPoller
 from obs_client import OBSClient
 from bitrate_engine import BitrateEngine
@@ -28,18 +32,21 @@ from scene_arbiter import SceneArbiter
 from overlay_server import OverlayServer
 from updater import UpdateChecker
 import autostart
+import app_log
+import diagnostics
+import setup_check
+from ui_logic import summarize, setup_steps, friendly_error, STATE_WORDS
 from gui.dashboard import DashboardTab
 from gui.settings_tab import SettingsTab
 from gui.presets_tab import PresetsTab
 from gui.log_tab import LogTab
 from gui.global_hotkey import GlobalHotkey
-from gui.themes import DARK_STYLESHEET, LIGHT_STYLESHEET, COLORS_DARK
+from gui.themes import COLORS_DARK, COLORS_LIGHT, build_stylesheet, make_check_image
 
 
 def make_icon():
     """Load the app icon from file, falling back to a procedural one."""
     # Try to load icon.png / icon.ico from the app directory
-    import sys
     search_dirs = [os.path.dirname(os.path.abspath(sys.argv[0]))]
     # PyInstaller single-file exe extracts data to _MEIPASS temp dir
     if getattr(sys, '_MEIPASS', None):
@@ -76,6 +83,31 @@ def make_icon():
     return QIcon(pixmap)
 
 
+BADGE_COLORS = {"ok": "#3ec45c", "low": "#e0a030", "down": "#e04040", "offline": "#8a8a8a"}
+
+
+def badge_icon(base: QIcon, level: str, paused: bool) -> QIcon:
+    """The app icon with a status dot in the corner; pause bars when auto-switch is off."""
+    size = 64
+    pixmap = base.pixmap(size, size)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    d = 34
+    x = y = size - d
+    painter.setPen(QColor(0, 0, 0, 160))
+    painter.setBrush(QColor(BADGE_COLORS.get(level, BADGE_COLORS["offline"])))
+    painter.drawEllipse(x, y, d - 1, d - 1)
+    if paused:
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("white"))
+        bar_w, bar_h = 6, 16
+        top = y + (d - bar_h) // 2
+        painter.drawRect(x + d // 2 - bar_w - 2, top, bar_w, bar_h)
+        painter.drawRect(x + d // 2 + 2, top, bar_w, bar_h)
+    painter.end()
+    return QIcon(pixmap)
+
+
 class EngineControl(QObject):
     """Per-engine request signals. Emitting one queues the call into the
     engine thread (the engine's slots run there)."""
@@ -108,16 +140,28 @@ class StreamRuntime:
 class MainWindow(QMainWindow):
     # Background Fetch Sources result: scene, state_key, items
     _sources_ready = pyqtSignal(str, str, list)
+    # Setup check result from its worker thread: list of problem strings
+    _setup_checked = pyqtSignal(list)
+    # Remote control command from the web server thread: action, value, stream id
+    _api_command = pyqtSignal(str, str, str)
 
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_NAME)
-        self.setMinimumSize(720, 480)
+        # Below this the dashboard toolbar can't fit its buttons
+        self.setMinimumSize(900, 600)
         self.resize(1100, 720)
 
         # Core components
         self.cfg = ConfigManager()
+        # Rolling log file next to the settings (%APPDATA%\StreamGuardian\logs)
+        app_log.setup_file_log(self.cfg.config_dir)
+        app_log.write(f"===== {APP_NAME} {APP_VERSION} starting =====")
         self.obs = OBSClient(self.cfg)
+        self._setup_issues = None   # last setup check result (None = not run yet)
+        self._setup_check_running = False
+        self._setup_announce = False
+        self._last_error_dialog = 0.0
 
         # Engine thread shared by every stream's engine, with one scene arbiter
         self.engine_thread = QThread(self)
@@ -125,13 +169,27 @@ class MainWindow(QMainWindow):
         self.arbiter = SceneArbiter(self.obs)
         self.arbiter.moveToThread(self.engine_thread)
         self.runtimes = {}   # stream id -> StreamRuntime, in config order
-        self.selected_id = self.cfg.streams()[0]["id"]
-        self._override = False
+        # Window size, tab and stream from last time; kept out of config.json
+        # so presets and diagnostics don't carry them
+        self._window_state_path = os.path.join(str(self.cfg.config_dir), "window_state.json")
+        self._window_state = self._read_window_state()
+        ids = [st["id"] for st in self.cfg.streams()]
+        last = self._window_state.get("stream")
+        self.selected_id = last if last in ids else ids[0]
+        self._autoswitch_on = True
+        self._autoswitch_off_since = 0.0
+        self._obs_connected = False
+        self._obs_down_logged = False
+        self._summary = None
+        self._badge_cache = {}
+        self._check_image = None   # tick image path, written on first theme apply
 
         # Alert sounds are played here: QMediaPlayer belongs on the GUI thread
         self._init_audio()
 
         self.overlay = OverlayServer()
+        self.overlay.on_command = lambda action, value, sid: self._api_command.emit(action, value, sid)
+        self.overlay.meta = {"version": APP_VERSION, "autoswitch": True}
         self.updater = UpdateChecker(APP_VERSION, parent=self)
         self._update_manual = False
 
@@ -150,7 +208,7 @@ class MainWindow(QMainWindow):
         self._connect_signals()
 
         if self.cfg.load_message:
-            self.tab_log.append(f"CONFIG: {self.cfg.load_message}")
+            self.tab_log.append(f"Config: {self.cfg.load_message}")
 
         # Apply theme
         self._apply_theme()
@@ -158,6 +216,8 @@ class MainWindow(QMainWindow):
         # Always-on-top flag (main.py decides whether to show the window)
         if self.cfg.get("gui", "always_on_top"):
             self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+
+        self._restore_window_state()
 
         # Start services: engine thread first so no sample arrives before it runs
         self.engine_thread.start()
@@ -231,6 +291,17 @@ class MainWindow(QMainWindow):
 
         # Help menu
         help_menu = menubar.addMenu("&Help")
+        act_check = QAction("Check Setup Against OBS", self)
+        act_check.triggered.connect(lambda: self._run_setup_check(announce=True))
+        help_menu.addAction(act_check)
+        act_diag = QAction("Copy Diagnostics", self)
+        act_diag.setToolTip("Copy version, settings (secrets removed) and recent log to the clipboard")
+        act_diag.triggered.connect(self._copy_diagnostics)
+        help_menu.addAction(act_diag)
+        act_logs = QAction("Open Log Folder", self)
+        act_logs.triggered.connect(self._open_log_folder)
+        help_menu.addAction(act_logs)
+        help_menu.addSeparator()
         act_update = QAction("Check for Updates...", self)
         act_update.triggered.connect(self._check_updates_manual)
         help_menu.addAction(act_update)
@@ -255,7 +326,9 @@ class MainWindow(QMainWindow):
     def _build_statusbar(self):
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
-        self.status_bar.showMessage("Starting up...")
+        # A normal (non-permanent) widget: temporary messages cover it, then it returns
+        self.status_label = QLabel("Starting up...")
+        self.status_bar.addWidget(self.status_label, 1)
 
     def _build_tray(self):
         if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -268,8 +341,8 @@ class MainWindow(QMainWindow):
         act_show = tray_menu.addAction("Show")
         act_show.triggered.connect(self._show_from_tray)
 
-        self._tray_override_action = tray_menu.addAction("Turn Auto-Switch OFF")
-        self._tray_override_action.triggered.connect(self._toggle_override_from_tray)
+        self._tray_autoswitch_action = tray_menu.addAction("Turn Auto-switch Off")
+        self._tray_autoswitch_action.triggered.connect(self._toggle_autoswitch)
 
         tray_menu.addSeparator()
         act_quit = tray_menu.addAction("Quit")
@@ -284,14 +357,15 @@ class MainWindow(QMainWindow):
         return self._tray is not None
 
     def _build_hotkey(self):
-        """Create the system-wide override hotkey and register it from config."""
+        """Create the system-wide auto-switch hotkey and register it from config."""
         self._hotkey = GlobalHotkey(self, parent=self)
-        self._hotkey.activated.connect(self._toggle_override_hotkey)
+        self._hotkey.activated.connect(self._toggle_autoswitch)
         self._register_hotkey()
 
     def _register_hotkey(self):
         try:
             self.tab_log.append(self._hotkey.register(self.cfg.get("override", "hotkey")))
+            self.tab_settings.set_hotkey_status(self._hotkey.status, self._hotkey.status_ok)
         except Exception as e:
             self.tab_log.append(f"Failed to register hotkey: {e}")
 
@@ -301,11 +375,20 @@ class MainWindow(QMainWindow):
         self.obs.scene_changed.connect(self._on_scene_changed)
         self.obs.scene_list_updated.connect(self._on_scene_list)
         self.obs.transition_list_updated.connect(self._on_transition_list)
-        self.obs.error.connect(lambda msg: self.tab_log.append(f"OBS ERROR: {msg}"))
+        self.obs.error.connect(lambda msg: self.tab_log.append(f"OBS error: {msg}"))
+        self._setup_checked.connect(self._on_setup_checked)
+        self._api_command.connect(self._on_api_command)
+        self.tab_settings.request_setup_check.connect(lambda: self._run_setup_check(announce=True))
+        self.tab_settings.request_play.connect(self._play_audio)
+        # Setup check runs shortly after OBS connects and whenever its scene
+        # list or the settings change (debounced: several triggers, one check)
+        self._setup_timer = QTimer(self)
+        self._setup_timer.setSingleShot(True)
+        self._setup_timer.setInterval(1500)
+        self._setup_timer.timeout.connect(self._run_setup_check)
 
         # Scene arbiter (shared by all streams, lives on the engine thread)
         self.arbiter.log_entry.connect(self.tab_log.append)
-        self.arbiter.scene_switched.connect(self._on_scene_switch)
 
         # Rehearsal buttons act on the stream shown on the dashboard
         self.tab_dashboard.btn_test_low.clicked.connect(lambda: self._simulate("low"))
@@ -319,11 +402,22 @@ class MainWindow(QMainWindow):
         self._sources_ready.connect(self._on_sources_ready)
         self.tab_presets.preset_loaded.connect(self._on_preset_loaded)
 
-        # Override toggle
-        self.tab_dashboard.btn_override.toggled.connect(self._on_override_toggle)
+        self.tab_dashboard.btn_autoswitch.toggled.connect(self._set_autoswitch)
+        d = self.tab_dashboard
+        d.srs_status.clicked.connect(lambda: self._open_settings("Stream"))
+        d.stream_status.clicked.connect(lambda: self._open_settings("Stream"))
+        d.obs_status.clicked.connect(lambda: self._open_settings("OBS"))
+        d.open_settings.connect(self._open_settings)
+        d.getting_started_hidden.connect(self._on_getting_started_hidden)
+        # Reminds from the tray while auto-switch stays off
+        self._reminder_timer = QTimer(self)
+        self._reminder_timer.setSingleShot(True)
+        self._reminder_timer.timeout.connect(self._remind_autoswitch_off)
 
         # Log toggle from dashboard
         self.tab_dashboard.btn_log_toggle.toggled.connect(self._on_log_toggle)
+        self.tab_dashboard.spin_graph_window.valueChanged.connect(
+            lambda _v: self.tab_settings.sync_external())
 
         # Updates
         self.updater.result.connect(self._on_update_result)
@@ -347,10 +441,13 @@ class MainWindow(QMainWindow):
             rt.engine.prefix_logs = multi  # plain bool, read on the engine thread
         if self.selected_id not in self.runtimes:
             self.selected_id = configured[0]
-        self.overlay.set_order(configured)
+        self.overlay.set_streams([(sid, self.runtimes[sid].name) for sid in configured])
         self.tab_dashboard.set_streams([(sid, rt.name) for sid, rt in self.runtimes.items()],
                                        self.selected_id)
+        self.tab_log.set_streams([rt.name for rt in self.runtimes.values()])
+        self._refresh_getting_started()
         self._select_stream(self.selected_id)
+        self._refresh_summary()
 
     def _start_stream(self, sid: str):
         view = self.cfg.stream_view(sid)
@@ -366,13 +463,14 @@ class MainWindow(QMainWindow):
         poller.bitrate_update.connect(engine.process_bitrate)
         poller.stream_online.connect(engine.set_stream_online)
         poller.link_stats.connect(engine.set_link_stats)
+        self.obs.streaming_changed.connect(engine.set_obs_streaming)
+        engine.set_obs_streaming(self.obs.is_streaming)
         # Window updates (bound methods of this window: delivered on the GUI thread)
         poller.connection_status.connect(self._on_srs_status)
         poller.stream_online.connect(self._on_stream_status)
         poller.error.connect(self._on_poller_error)
         engine.state_changed.connect(self._on_state_changed)
         engine.stats_updated.connect(self._on_stats)
-        engine.source_toggle_triggered.connect(self._on_source_toggle)
         engine.log_entry.connect(self.tab_log.append)
         engine.play_audio.connect(self._play_audio)
         engine.test_mode_changed.connect(self._on_test_mode)
@@ -383,7 +481,7 @@ class MainWindow(QMainWindow):
         control.sig_simulate.connect(engine.simulate)
         control.sig_retire.connect(engine.retire)
 
-        if self._override:
+        if not self._autoswitch_on:
             control.sig_override.emit(True)
         if self.cfg.get("logging", "enabled"):
             control.sig_logging.emit(True)
@@ -398,6 +496,7 @@ class MainWindow(QMainWindow):
         rt.control.sig_retire.emit()
         rt.engine.deleteLater()
         self.tab_log.append(f"Stream '{rt.name}' removed")
+        self._refresh_summary()
 
     def _runtime_for_sender(self):
         src = self.sender()
@@ -439,10 +538,13 @@ class MainWindow(QMainWindow):
             "average_kbps": stats.get("average_kbps", 0),
             "link": stats.get("link", {}),
         })
-        self.tab_dashboard.update_stream_chip(sid, rt.name, stats.get("state", "NORMAL"),
+        self.tab_dashboard.update_stream_chip(sid, rt.name, self._display_state(stats),
                                               bool(stats.get("test")))
         if sid == self.selected_id:
             self._render_stats(stats)
+        self._refresh_summary()
+        if self.tab_settings.isVisible():
+            self.tab_settings.update_live(sid, stats)
 
     def _render_stats(self, stats: dict):
         self.tab_dashboard.update_stats(stats)
@@ -452,35 +554,127 @@ class MainWindow(QMainWindow):
         rt = self._runtime_for_sender()
         if not rt:
             return
+        changed = rt.srs_status[0] != connected
         rt.srs_status = (connected, message)
+        if changed:
+            self._refresh_getting_started()
         if rt.id == self.selected_id:
             self.tab_dashboard.srs_status.set_status(connected, message)
-        if connected:
-            self.status_bar.showMessage("Ingest connected | Monitoring bitrate")
 
     def _on_stream_status(self, online: bool, stream_id: str):
         rt = self._runtime_for_sender()
         if not rt:
             return
-        rt.stream_status = (True, stream_id or "online") if online else (False, "No stream detected")
+        waiting = (rt.stats or {}).get("waiting", rt.engine.waiting)
+        rt.stream_status = (True, stream_id or "online") if online else \
+            (False, "Not live yet" if waiting else "No stream detected")
         if rt.id == self.selected_id:
             self.tab_dashboard.stream_status.set_status(*rt.stream_status)
 
     def _on_poller_error(self, msg: str):
         rt = self._runtime_for_sender()
         prefix = f"[{rt.name}] " if rt and len(self.runtimes) > 1 else ""
-        self.tab_log.append(f"{prefix}INGEST ERROR: {msg}")
+        self.tab_log.append(f"{prefix}Ingest error: {msg}")
 
     def _on_obs_status(self, connected: bool, message: str):
         self.tab_dashboard.obs_status.set_status(connected, message)
+        was = self._obs_connected
+        self._obs_connected = connected
+        self._refresh_summary()
+        self._refresh_getting_started()
         if connected:
+            self._obs_down_logged = False
             self.tab_log.append(f"OBS: {message}")
+            self._setup_timer.start()
+        elif was or not self._obs_down_logged:
+            # Once per outage: reconnect attempts repeat every few seconds
+            self._obs_down_logged = True
+            self.tab_log.append(f"OBS not connected: {friendly_error(message)} (retrying)")
 
     def _on_scene_changed(self, scene: str):
         self.tab_dashboard.update_scene(scene)
 
     def _on_scene_list(self, scenes: list):
         self.tab_settings.update_scene_combos(scenes)
+        self._setup_timer.start()  # a scene may have been renamed or deleted
+
+    # --- Setup check ---
+
+    def _run_setup_check(self, announce: bool = False):
+        """Check settings against OBS on a worker thread (OBS requests)."""
+        if not self.obs.is_connected:
+            if announce:
+                QMessageBox.information(self, APP_NAME, "Connect to OBS first: the setup check "
+                                        "compares your settings with OBS's scenes and sources.")
+            return
+        if self._setup_check_running:
+            return
+        self._setup_check_running = True
+        self._setup_announce = announce
+
+        def work():
+            try:
+                snap = setup_check.collect_obs_snapshot(self.cfg, self.obs)
+                issues = setup_check.check_setup(self.cfg, *snap)
+            except Exception as e:
+                issues = [f"Setup check could not finish: {e}"]
+            self._setup_checked.emit(issues)
+        threading.Thread(target=work, daemon=True, name="SetupCheck").start()
+
+    def _on_setup_checked(self, issues: list):
+        self._setup_check_running = False
+        changed = issues != self._setup_issues
+        self._setup_issues = issues
+        self.tab_dashboard.set_setup_issues(issues)
+        if changed or self._setup_announce:
+            if issues:
+                self.tab_log.append(f"Setup check: {len(issues)} problem(s) found")
+                for msg in issues:
+                    self.tab_log.append(f"Setup check: {msg}")
+            else:
+                self.tab_log.append("Setup check: every scene and source in your settings exists in OBS")
+        if self._setup_announce:
+            self._setup_announce = False
+            if issues:
+                QMessageBox.warning(self, "Setup Check",
+                                    f"{len(issues)} problem(s) found:\n\n" + "\n".join(f"- {m}" for m in issues))
+            else:
+                QMessageBox.information(self, "Setup Check",
+                                        "Every scene, source and transition in your settings exists in OBS.")
+
+    # --- Diagnostics and errors ---
+
+    def _copy_diagnostics(self):
+        report = diagnostics.build_report(self.cfg, APP_VERSION, self.obs.is_connected, self._setup_issues)
+        QApplication.clipboard().setText(report)
+        self.tab_log.append("Diagnostics copied to the clipboard")
+        QMessageBox.information(
+            self, "Copy Diagnostics",
+            "Diagnostics copied to the clipboard: version, settings (passwords, tokens and "
+            "webhook URLs removed) and the recent log. Paste it into a message to whoever "
+            "is helping you.",
+        )
+
+    def _open_log_folder(self):
+        path = app_log.log_path()
+        folder = str(path.parent) if path else str(self.cfg.config_dir)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+
+    def on_unexpected_error(self, summary: str, details: str):
+        """An exception nobody caught (any thread). Logged; the app keeps running."""
+        self.tab_log.append(f"Unexpected error: {summary} (details in the log file)")
+        now = time.monotonic()
+        if now - self._last_error_dialog < 60:
+            return  # one dialog a minute at most
+        self._last_error_dialog = now
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(APP_NAME)
+        box.setText("Stream Guardian ran into an unexpected error and kept running.")
+        box.setInformativeText(f"{summary}\n\nUse Help > Copy Diagnostics to send the details.")
+        box.setDetailedText(details)
+        box.setModal(False)
+        box.show()
 
     def _on_transition_list(self, transitions: list):
         self.tab_settings.update_transition_combos(transitions)
@@ -501,25 +695,20 @@ class MainWindow(QMainWindow):
     def _on_state_changed(self, new_state: str, old_state: str):
         rt = self._runtime_for_sender()
         name = f"{rt.name}: " if rt and len(self.runtimes) > 1 else ""
-        self.tab_log.append(f"State: {name}{old_state} → {new_state}")
+        if rt and rt.engine.is_backup_feed and not rt.test:
+            return  # a standby feed's changes aren't worth a notification
         if self._tray:
             suffix = " (test)" if rt and rt.test else ""
             self._tray.showMessage(
                 APP_NAME,
-                f"{name}Stream state: {new_state.replace('_', ' ').title()}{suffix}",
+                f"{name}{STATE_WORDS.get(new_state, new_state)}{suffix}",
                 QSystemTrayIcon.MessageIcon.Information,
                 3000,
             )
 
-    def _on_scene_switch(self, scene: str, reason: str):
-        self.tab_log.append(f"AUTO-SWITCH → {scene} ({reason})")
-
-    def _on_source_toggle(self, scene: str, source: str, visible: bool, reason: str):
-        action = "shown" if visible else "hidden"
-        self.tab_log.append(f"SOURCE TOGGLE: '{source}' in '{scene}' {action} ({reason})")
-
     def _on_log_toggle(self, enabled: bool):
         """Start or stop CSV bitrate logging for every stream."""
+        self.tab_settings.sync_external()
         for rt in self.runtimes.values():
             rt.control.sig_logging.emit(enabled)
 
@@ -528,42 +717,111 @@ class MainWindow(QMainWindow):
         if not rt:
             return
         rt.test = state_name
+        if state_name and not self.cfg.get("gui", "rehearsed"):
+            self.cfg.set("gui", "rehearsed", True)
+            self.cfg.save()
+            self._refresh_getting_started()
         if rt.id == self.selected_id:
             self.tab_dashboard.set_test_mode(state_name)
 
-    # --- Override ---
+    def _refresh_getting_started(self):
+        def actions_set(view):
+            for key in ("low_bitrate", "disconnect"):
+                mode = view.get("scenes", f"{key}_mode")
+                field = f"{key}_source_name" if mode == "source" else f"{key}_scene"
+                if not view.get("scenes", field):
+                    return False
+            return True
+        runtimes = list(self.runtimes.values())
+        self.tab_dashboard.set_getting_started(setup_steps(
+            self._obs_connected,
+            bool(runtimes) and all(rt.srs_status[0] for rt in runtimes),
+            bool(runtimes) and all(actions_set(rt.view) for rt in runtimes),
+            bool(self.cfg.get("gui", "rehearsed")),
+        ))
 
-    def _on_override_toggle(self, enabled: bool):
+    def _on_getting_started_hidden(self):
+        self.cfg.set("gui", "getting_started_hidden", True)
+        self.cfg.save()
+
+    def _open_settings(self, page: str):
+        self.tabs.setCurrentWidget(self.tab_settings)
+        self.tab_settings.show_page(page, self.selected_id)
+
+    # --- Auto-switch ---
+
+    def _set_autoswitch(self, on: bool):
+        """Single entry point for the button, tray, hotkey and remote control."""
+        on = bool(on)
+        if on == self._autoswitch_on:
+            self.tab_dashboard.set_autoswitch(on)
+            return
         # Engine-held, not saved to config: a restart always resumes protection
-        self._override = enabled
+        self._autoswitch_on = on
+        self.overlay.meta["autoswitch"] = on
         for rt in self.runtimes.values():
-            rt.control.sig_override.emit(enabled)
+            rt.control.sig_override.emit(not on)
+        self.tab_dashboard.set_autoswitch(on)
         if self._tray:
-            self._tray_override_action.setText(
-                "Turn Auto-Switch ON" if enabled else "Turn Auto-Switch OFF"
-            )
-        btn = self.tab_dashboard.btn_override
-        if enabled:
-            btn.setText("⏸ Auto-Switch OFF")
-            btn.setStyleSheet(
-                "background-color: #e04040; color: white; border: none; "
-                "border-radius: 4px; padding: 7px 18px;"
-            )
-            self.tab_log.append("Manual override ENABLED — auto-switching disabled")
+            self._tray_autoswitch_action.setText(
+                "Turn Auto-switch Off" if on else "Turn Auto-switch On")
+        if on:
+            self._reminder_timer.stop()
+            self.tab_log.append("Auto-switch turned on: protection is active")
         else:
-            btn.setText("⏸ Auto-Switch ON")
-            btn.setStyleSheet("")
-            self.tab_log.append("Manual override DISABLED — auto-switching active")
+            self._autoswitch_off_since = time.time()
+            self._start_reminder()
+            self.tab_log.append("Auto-switch turned off: OBS scenes will not change automatically")
+        self._refresh_summary()
 
-    def _toggle_override_hotkey(self):
-        """Called by global hotkey shortcut."""
-        btn = self.tab_dashboard.btn_override
-        btn.setChecked(not btn.isChecked())
+    def _toggle_autoswitch(self):
+        self._set_autoswitch(not self._autoswitch_on)
 
-    def _toggle_override_from_tray(self):
-        """Called from tray context menu."""
-        btn = self.tab_dashboard.btn_override
-        btn.setChecked(not btn.isChecked())
+    def _start_reminder(self):
+        minutes = int(self.cfg.get("override", "reminder_min") or 0)
+        if minutes > 0 and self._tray:
+            self._reminder_timer.start(minutes * 60_000)
+
+    def _remind_autoswitch_off(self):
+        if self._autoswitch_on or not self._tray:
+            return
+        minutes = round((time.time() - self._autoswitch_off_since) / 60)
+        self._tray.showMessage(
+            APP_NAME,
+            f"Auto-switch has been off for {minutes} minutes. Protection is paused.",
+            QSystemTrayIcon.MessageIcon.Warning, 8000)
+        self._start_reminder()
+
+    @staticmethod
+    def _display_state(stats) -> str:
+        """Engine state, or a display-only one (see ui_logic.STATE_WORDS)."""
+        stats = stats or {}
+        state = stats.get("state", "NORMAL")
+        if stats.get("waiting"):
+            return "WAITING"
+        if stats.get("idle") == "obs_not_streaming":
+            return "OBS_IDLE"
+        if stats.get("backup_feed") and state != "NORMAL":
+            return "BACKUP_" + state
+        return state
+
+    def _refresh_summary(self):
+        """Tray icon and tooltip, window title and status bar, from all streams."""
+        summary = summarize(
+            [(rt.name, self._display_state(rt.stats)) for rt in self.runtimes.values()],
+            self._obs_connected, self._autoswitch_on)
+        if summary == self._summary:
+            return
+        self._summary = summary
+        self.setWindowTitle(f"{APP_NAME} - {summary['title']}" if summary["title"] else APP_NAME)
+        self.status_label.setText(summary["status"])
+        if self._tray:
+            key = (summary["level"], summary["paused"])
+            if key not in self._badge_cache:
+                self._badge_cache[key] = badge_icon(self._icon, *key)
+            self._tray.setIcon(self._badge_cache[key])
+            # Windows truncates tray tooltips at 127 characters
+            self._tray.setToolTip(f"{APP_NAME}\n{summary['tooltip']}"[:127])
 
     # --- Settings ---
 
@@ -580,6 +838,10 @@ class MainWindow(QMainWindow):
 
         # Re-register hotkey (takes effect immediately, no restart needed)
         self._register_hotkey()
+        if not self._autoswitch_on:
+            self._reminder_timer.stop()
+            self._start_reminder()
+        self._refresh_getting_started()
 
         # Graph line visibility options
         self.tab_dashboard.refresh_graph_options()
@@ -607,10 +869,11 @@ class MainWindow(QMainWindow):
 
         self._apply_overlay()
         self._apply_autostart()
+        self._setup_timer.start()
 
     def _report_save_error(self):
         if self.cfg.save_error:
-            self.tab_log.append(f"CONFIG ERROR: {self.cfg.save_error}")
+            self.tab_log.append(f"Config error: {self.cfg.save_error}")
 
     def _on_preset_loaded(self):
         # Run the full settings-changed path so streams, logging, hotkey,
@@ -618,22 +881,42 @@ class MainWindow(QMainWindow):
         self.tab_settings.reload_streams()
         self._on_settings_changed()
         self.tab_log.append("Preset loaded, settings refreshed")
+        self.status_bar.showMessage("Preset loaded", 5000)
 
     def _apply_overlay(self):
-        want = self.cfg.get("overlay", "enabled")
+        """Run the local web server if the overlay or the remote control API is on."""
+        overlay_on = bool(self.cfg.get("overlay", "enabled"))
+        api_on = bool(self.cfg.get("overlay", "api_enabled")) and bool(self.cfg.get("overlay", "api_token"))
+        self.overlay.serve_overlay = overlay_on
+        self.overlay.api_enabled = api_on
+        self.overlay.api_token = self.cfg.get("overlay", "api_token")
+        want = overlay_on or api_on
         port = int(self.cfg.get("overlay", "port"))
         lan = bool(self.cfg.get("overlay", "allow_lan"))
         host = "0.0.0.0" if lan else "127.0.0.1"
         if want and (not self.overlay.running or self.overlay.bound != (host, port)):
             err = self.overlay.start(port, lan)
             if err:
-                self.tab_log.append(f"OVERLAY ERROR: {err}")
+                self.tab_log.append(f"Web server error: {err}")
             else:
-                self.tab_log.append(f"Overlay running: http://127.0.0.1:{port}/"
-                                    + (" (also reachable from your network)" if lan else ""))
+                parts = [p for p, on in (("overlay", overlay_on), ("remote control", api_on)) if on]
+                self.tab_log.append(f"Web server running on http://127.0.0.1:{port}/ ({' and '.join(parts)})"
+                                    + (", also reachable from your network" if lan else ""))
         elif not want and self.overlay.running:
             self.overlay.stop()
-            self.tab_log.append("Overlay stopped")
+            self.tab_log.append("Web server stopped")
+
+    def _on_api_command(self, action: str, value: str, sid: str):
+        """Remote control (Stream Deck, bots), delivered on the GUI thread."""
+        if action == "autoswitch":
+            want_on = {"on": True, "off": False, "toggle": not self._autoswitch_on}[value]
+            self.tab_log.append(f"Remote control: auto-switch {'on' if want_on else 'off'}")
+            self._set_autoswitch(want_on)
+        elif action == "test":
+            rt = self.runtimes.get(sid)
+            if rt:
+                self.tab_log.append(f"Remote control: test {value or 'end'} on '{rt.name}'")
+                rt.control.sig_simulate.emit(value)
 
     def _apply_autostart(self):
         if not autostart.supported():
@@ -657,7 +940,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, APP_NAME, f"You have the latest version ({APP_VERSION}).")
             return
         msg = f"{APP_NAME} {tag} is available (you have {APP_VERSION})."
-        self.tab_log.append(f"UPDATE: {msg} {url}")
+        self.tab_log.append(f"Update: {msg} {url}")
         self.status_bar.showMessage(msg, 15000)
         if manual:
             if QMessageBox.question(self, APP_NAME, msg + "\n\nOpen the download page?") \
@@ -675,26 +958,26 @@ class MainWindow(QMainWindow):
     # --- Theme ---
 
     def _apply_theme(self):
-        theme = self.cfg.get("gui", "theme")
-        if theme == "dark":
-            QApplication.instance().setStyleSheet(DARK_STYLESHEET)
-            self.act_dark.setChecked(True)
-            self.act_light.setChecked(False)
-        else:
-            QApplication.instance().setStyleSheet(LIGHT_STYLESHEET)
-            self.act_dark.setChecked(False)
-            self.act_light.setChecked(True)
+        dark = self.cfg.get("gui", "theme") == "dark"
+        if self._check_image is None:
+            self._check_image = make_check_image(self.cfg.config_dir)
+        QApplication.instance().setStyleSheet(
+            build_stylesheet(COLORS_DARK if dark else COLORS_LIGHT, self._check_image))
+        self.act_dark.setChecked(dark)
+        self.act_light.setChecked(not dark)
         self.tab_dashboard.refresh_theme()
 
     def _set_theme(self, theme: str):
         self.cfg.set("gui", "theme", theme)
         self.cfg.save()
         self._apply_theme()
+        self.tab_settings.sync_external()
 
     def _toggle_on_top(self, checked):
         self.cfg.set("gui", "always_on_top", checked)
         self.cfg.save()
         self._apply_on_top(checked)
+        self.tab_settings.sync_external()
 
     def _apply_on_top(self, on_top):
         flags = self.windowFlags()
@@ -731,13 +1014,47 @@ class MainWindow(QMainWindow):
             )
             event.ignore()
         else:
-            # Accepting the event closes the window but does NOT stop the
-            # Qt event loop on its own — background QThreads (ingest, OBS)
-            # keep the process alive. Explicitly quit the application so
-            # the process actually exits.
+            if not self._confirm_unapplied():
+                event.ignore()
+                return
+            # Accepting the event closes the window but does not stop the Qt
+            # event loop: the ingest and OBS threads would keep the process alive.
             self._shutdown()
             event.accept()
             QApplication.quit()
+
+    # --- Window state ---
+
+    def _read_window_state(self) -> dict:
+        try:
+            with open(self._window_state_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _restore_window_state(self):
+        geometry = self._window_state.get("geometry")
+        if isinstance(geometry, str):
+            try:
+                self.restoreGeometry(QByteArray.fromHex(geometry.encode("ascii")))
+            except (ValueError, UnicodeEncodeError):
+                pass
+        tab = self._window_state.get("tab")
+        if isinstance(tab, int) and 0 <= tab < self.tabs.count():
+            self.tabs.setCurrentIndex(tab)
+
+    def _save_window_state(self):
+        state = {
+            "geometry": bytes(self.saveGeometry().toHex()).decode("ascii"),
+            "tab": self.tabs.currentIndex(),
+            "stream": self.selected_id,
+        }
+        try:
+            with open(self._window_state_path, "w", encoding="utf-8") as f:
+                json.dump(state, f)
+        except OSError:
+            pass  # cosmetic: next launch just opens at the default size
 
     # --- Session ---
 
@@ -750,20 +1067,44 @@ class MainWindow(QMainWindow):
     # --- Quit ---
 
     def _quit(self):
+        if not self._confirm_unapplied():
+            return
         self._shutdown()
         QApplication.quit()
+
+    def _confirm_unapplied(self) -> bool:
+        """Ask about unapplied Settings edits. False means don't quit."""
+        if getattr(self, "_quit_confirmed", False) or not self.tab_settings.has_unapplied_changes():
+            return True
+        if not self.isVisible():
+            self._show_from_tray()
+        self.tabs.setCurrentWidget(self.tab_settings)
+        box = QMessageBox(self)
+        box.setWindowTitle(APP_NAME)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText("Some settings changes haven't been applied.")
+        box.setInformativeText("Apply them before quitting?")
+        apply_btn = box.addButton("Apply and Quit", QMessageBox.ButtonRole.AcceptRole)
+        discard_btn = box.addButton("Quit Without Applying", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(apply_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is apply_btn:
+            self.tab_settings._apply(emit=False)
+            self._report_save_error()
+        elif clicked is not discard_btn:
+            return False
+        self._quit_confirmed = True
+        return True
 
     def _shutdown(self):
         # Reached twice on Exit (from _quit, then closeEvent as the app quits)
         if getattr(self, "_shut_down", False):
             return
         self._shut_down = True
+        self._save_window_state()
         self.tab_log.append("Shutting down...")
-        # Auto-save current UI settings so nothing is lost on close
-        try:
-            self.tab_settings._apply(emit=False)
-        except Exception:
-            pass
         self._hotkey.unregister()
         self.overlay.stop()
         # Stop the data sources, then the engine thread (lets any in-flight
@@ -795,11 +1136,14 @@ class MainWindow(QMainWindow):
             "<li>Real-time bitrate graph with rolling average</li>"
             "<li>Per-state scene switch <i>or</i> source visibility toggle, with per-scene targets</li>"
             "<li>Grace period, recovery delay, and cooldown timers</li>"
-            "<li>SRT packet loss and round-trip time limits (MediaMTX)</li>"
+            "<li>Oryx/SRS, MediaMTX, SRT Live Server, BELABOX cloud, nginx-rtmp,<br>"
+            "Node-Media-Server, Nimble Streamer and RIST, with server templates</li>"
+            "<li>SRT/RIST packet loss and round-trip time limits</li>"
+            "<li>Backup feeds and an only-while-streaming option</li>"
             "<li>Rehearse buttons to test your setup before going live</li>"
             "<li>Browser-source overlay, OBS custom events, recording chapters</li>"
             "<li>Audio alerts and Discord / Slack / custom webhooks</li>"
-            "<li>System-wide hotkey for manual override toggle</li>"
+            "<li>System-wide hotkey to turn auto-switch on and off</li>"
             "<li>Presets, CSV logging and session summaries</li>"
             "<li>Start with Windows, update notices, system tray</li>"
             "</ul>"

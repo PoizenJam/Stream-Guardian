@@ -2,7 +2,12 @@
 """
 PyInstaller spec file.
 Build with: pyinstaller build.spec
-App name/version are defined in config_manager.py — change them there.
+App name/version are defined in config_manager.py (change them there).
+
+Output (2.1+): a folder, dist/StreamGuardian/ with StreamGuardian.exe and an
+_internal/ folder. A single-file EXE unpacked itself to a temp folder on
+every launch, which was slower and a common trigger for antivirus false
+positives on an unsigned app. UPX compression is off for the same reason.
 """
 import importlib.util, os, sys
 
@@ -43,16 +48,13 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,   # binaries go in the folder (COLLECT below)
     name=_EXE_NAME,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
-    upx_exclude=[],
-    runtime_tmpdir=None,
+    upx=False,
     console=False,           # No console window
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -60,4 +62,13 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon='icon.ico',          # App icon (multi-resolution)
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    name=_EXE_NAME,
 )

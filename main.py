@@ -8,9 +8,9 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from PyQt6.QtWidgets import QApplication, QMessageBox
-from PyQt6.QtCore import Qt
 
 from config_manager import APP_NAME, APP_INTERNAL_NAME, APP_VERSION
+import app_log
 from single_instance import SingleInstance
 from gui.main_window import MainWindow, make_icon
 
@@ -19,6 +19,9 @@ def main():
     os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
 
     app = QApplication(sys.argv)
+    # Before anything else: an exception escaping a Qt slot would otherwise
+    # close the app (PyQt6 calls qFatal unless sys.excepthook is replaced).
+    error_reporter = app_log.install_error_handlers()
     app.setApplicationName(APP_NAME)
     app.setOrganizationName(APP_INTERNAL_NAME)
     app.setApplicationVersion(APP_VERSION)
@@ -42,6 +45,7 @@ def main():
     app.setQuitOnLastWindowClosed(False)
 
     window = MainWindow()
+    error_reporter.error.connect(window.on_unexpected_error)
     instance.activation_requested.connect(window._show_from_tray)
     app.aboutToQuit.connect(instance.release)
 

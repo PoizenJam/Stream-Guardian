@@ -5,6 +5,9 @@ Supports multiple backends:
   - MediaMTX:  polls /v3/paths/get/<name> for bytesReceived deltas
   - Generic:   polls a user-supplied JSON endpoint; uses JSONPath-style
                key to extract a numeric bitrate value (kbps)
+  - SRT Live Server (and irl-srt-server, BELABOX cloud), nginx-rtmp,
+    Node-Media-Server, Nimble Streamer, RIST: read a stats URL; parsing is
+    in ingest_parsers
 
 Bitrate modes (Oryx only):
   - Raw (default): Computes instantaneous bitrate from recv_bytes deltas
@@ -20,10 +23,17 @@ packetsReceivedDrop, msRTT) and emits per-poll deltas on link_stats. The
 legacy /v3/srtconns/ path is used because MediaMTX still serves it after the
 September 2026 rename to /v3/srt/conns/, so it works on old and new servers.
 """
+import base64
 import time
 from collections import deque
 import requests
 from PyQt6.QtCore import QThread, pyqtSignal
+
+import ingest_parsers as parsers
+from ingest_backends import FIELDS
+
+# Backends that read a full stats URL instead of host/port/path
+STATS_URL_BACKENDS = tuple(b for b, f in FIELDS.items() if "stats_url" in f)
 
 
 class IngestPoller(QThread):
@@ -31,8 +41,9 @@ class IngestPoller(QThread):
 
     bitrate_update = pyqtSignal(float, float, float)   # total_kbps, video_kbps, audio_kbps
     stream_online  = pyqtSignal(bool, str)              # is_online, stream_id
-    # SRT link stats (MediaMTX only): {"available": False} or per-poll deltas
-    # {"available": True, "received": n, "lost": n, "dropped": n, "rtt_ms": x}
+    # SRT/RIST link stats: {"available": False} or per-poll figures
+    # {"available": True, "received": n, "lost": n, "dropped": n, "rtt_ms": x,
+    #  "loss_known": bool}; loss_known is False when the server reports RTT only
     link_stats     = pyqtSignal(dict)
     connection_status = pyqtSignal(bool, str)            # connected, message
     error = pyqtSignal(str)
@@ -63,9 +74,9 @@ class IngestPoller(QThread):
         if backend == "mediamtx":
             stream_name = self.cfg.get("srs", "stream_name")
             if stream_name:
-                # Direct path lookup — returns full per-path stats including bytesReceived
+                # Direct path lookup: returns full per-path stats including bytesReceived
                 return f"{scheme}://{host}:{port}/v3/paths/get/{stream_name}"
-            # No specific stream — fall back to list (won't include bytesReceived,
+            # No specific stream: fall back to list (won't include bytesReceived,
             # but at least lets the user see paths exist)
             return f"{scheme}://{host}:{port}/v3/paths/list"
         elif backend == "generic":
@@ -79,8 +90,65 @@ class IngestPoller(QThread):
         headers = {"Accept": "application/json"}
         token = self.cfg.get("srs", "auth_token")
         if token:
-            headers["Authorization"] = f"Bearer {token}"
+            if self.cfg.get("srs", "backend") == "sls":
+                # irl-srt-server expects its API key as the bare header value
+                headers["Authorization"] = token
+            elif ":" in token:
+                # "user:password" means HTTP Basic (Node-Media-Server, MediaMTX users)
+                headers["Authorization"] = "Basic " + base64.b64encode(token.encode("utf-8")).decode("ascii")
+            else:
+                headers["Authorization"] = f"Bearer {token}"
         return headers
+
+    # ------------------------------------------------------------------
+    # Stats-URL backends (2.2)
+    # ------------------------------------------------------------------
+
+    def _get(self, url: str):
+        resp = self._session.get(url, headers=self._build_headers(), timeout=5)
+        resp.raise_for_status()
+        return resp
+
+    def _poll_stats_url(self, backend: str) -> parsers.Reading:
+        url = (self.cfg.get("srs", "stats_url") or "").strip().rstrip("/")
+        if not url:
+            raise ValueError("no stats URL set (Settings > Stream)")
+        app = self.cfg.get("srs", "stream_app")
+        key = self.cfg.get("srs", "stream_name")
+        if backend in ("sls", "belabox"):
+            return parsers.parse_sls(self._get(url).json(), key)
+        if backend == "nginx":
+            return parsers.parse_nginx(self._get(url).text, app, key)
+        if backend == "nms":
+            try:
+                data = self._get(f"{url}/{app}/{key}").json()
+            except requests.HTTPError as e:
+                if e.response.status_code == 404:
+                    return parsers.OFFLINE   # NMS answers 404 for a stream that isn't live
+                raise
+            return parsers.parse_nms(data, key)
+        if backend == "nimble":
+            srt = self._get(f"{url}/manage/srt_receiver_stats").json()
+            rtmp = self._get(f"{url}/manage/rtmp_status").json()
+            return parsers.parse_nimble(srt, rtmp, self.cfg.get("srs", "srt_receiver_id"), app, key)
+        if backend == "rist":
+            return parsers.parse_rist(self._get(url).json(), bool(self.cfg.get("srs", "rist_multipath")))
+        raise ValueError(f"unknown backend {backend!r}")
+
+    def _emit_link(self, link):
+        """Link figures from a parser Reading."""
+        if not link or not self.cfg.get("srs", "link_stats_enabled"):
+            self._emit_link_unavailable()
+            return
+        if "counters" in link:
+            deltas, self._srt_prev = parsers.link_from_counters(link, self._srt_prev)
+        else:
+            deltas = link.get("deltas")
+        received, lost, dropped = deltas if deltas else (0, 0, 0)
+        self._link_was_available = True
+        self.link_stats.emit({"available": True, "received": received, "lost": lost,
+                              "dropped": dropped, "rtt_ms": float(link.get("rtt_ms", 0.0)),
+                              "loss_known": deltas is not None})
 
     # ------------------------------------------------------------------
     # Oryx SRS helpers (unchanged from original srs_client.py)
@@ -114,8 +182,8 @@ class IngestPoller(QThread):
 
         self._byte_samples.append((live_ms, recv_bytes))
 
-        # One sample can't give a rate. Returning 0 here used to feed a fake
-        # 0 kbps reading into the average on every reconnect.
+        # One sample can't give a rate; returning 0 would put a fake 0 kbps
+        # reading into the average on every reconnect.
         if len(self._byte_samples) < 2:
             return None
 
@@ -190,7 +258,7 @@ class IngestPoller(QThread):
 
         # Detect which response shape we got
         if "items" in data:
-            # /v3/paths/list response — find the matching online path
+            # /v3/paths/list response: find the matching online path
             items = data.get("items", [])
             path = None
             for item in items:
@@ -206,7 +274,7 @@ class IngestPoller(QThread):
                         path = item
                         break
         else:
-            # /v3/paths/get/<name> response — single object
+            # /v3/paths/get/<name> response: single object
             path = data if online(data) else None
 
         if not path:
@@ -290,6 +358,7 @@ class IngestPoller(QThread):
             "lost": deltas[1],
             "dropped": deltas[2],
             "rtt_ms": float(conn.get("msRTT", 0.0)),
+            "loss_known": True,
             "_counters": counters,
         }
 
@@ -338,19 +407,25 @@ class IngestPoller(QThread):
             backend     = self.cfg.get("srs", "backend")
 
             try:
-                url     = self._build_url()
-                headers = self._build_headers()
-                resp    = self._session.get(url, headers=headers, timeout=5)
-                resp.raise_for_status()
-                data    = resp.json()
-
-                # Dispatch to backend-specific parser
-                if backend == "mediamtx":
-                    found, sid, total = self._poll_mediamtx(data)
-                elif backend == "generic":
-                    found, sid, total = self._poll_generic(data)
+                if backend in STATS_URL_BACKENDS:
+                    reading = self._poll_stats_url(backend)
+                    found, sid, total = reading.found, reading.sid, reading.kbps
+                    if found:
+                        self._emit_link(reading.link)
                 else:
-                    found, sid, total = self._poll_oryx(data)
+                    url     = self._build_url()
+                    headers = self._build_headers()
+                    resp    = self._session.get(url, headers=headers, timeout=5)
+                    resp.raise_for_status()
+                    data    = resp.json()
+
+                    # Dispatch to backend-specific parser
+                    if backend == "mediamtx":
+                        found, sid, total = self._poll_mediamtx(data)
+                    elif backend == "generic":
+                        found, sid, total = self._poll_generic(data)
+                    else:
+                        found, sid, total = self._poll_oryx(data)
 
                 # Connection succeeded
                 self.connection_status.emit(True, "Connected")
@@ -367,9 +442,8 @@ class IngestPoller(QThread):
                     self._emit_link_unavailable()
 
             except (requests.ConnectionError, requests.Timeout) as e:
-                # A hung server (timeout) is as unreachable as a refused one.
-                # Timeouts used to be excluded, so the engine received no
-                # samples at all and could never react.
+                # A hung server (timeout) is as unreachable as a refused one;
+                # without counting it the engine would get no samples at all.
                 consecutive_failures += 1
                 is_timeout = isinstance(e, requests.Timeout)
                 self.connection_status.emit(
@@ -410,7 +484,7 @@ class IngestPoller(QThread):
     def _offline_if_persistent(self, failures: int, limit: int):
         """Any repeated failure (refused, timeout, HTTP error, bad JSON) means
         the stream can't be seen; report it offline so the disconnect logic
-        can act. Previously only refused connections did this."""
+        can act."""
         if failures >= limit:
             self.stream_online.emit(False, "")
             self.bitrate_update.emit(0.0, 0.0, 0.0)

@@ -40,14 +40,16 @@ jobs:
       - name: Build EXE with PyInstaller
         run: pyinstaller build.spec
 
-      - name: Copy supporting files into dist
+      - name: Copy supporting files into the app folder
         run: |
-          Copy-Item -Path "README.md" -Destination "dist/"
+          Copy-Item -Path "README.md" -Destination "dist/StreamGuardian/"
 
-      - name: Create EXE zip
+      - name: Create portable zip
+        # The zip holds the StreamGuardian folder (EXE + _internal); users
+        # extract it and run StreamGuardian.exe from inside it.
         run: |
           $version = "${{ github.ref_name }}" -replace '^v', ''
-          Compress-Archive -Path "dist/*" -DestinationPath "StreamGuardian-${version}-Windows.zip"
+          Compress-Archive -Path "dist/StreamGuardian" -DestinationPath "StreamGuardian-${version}-Windows.zip"
 
       - name: Build installer (Inno Setup)
         # The portable zip is the primary download; don't fail the release if

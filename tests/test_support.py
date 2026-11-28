@@ -45,14 +45,52 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(read_json(cfg.backup_path)["obs"]["port"], 1111)
 
     def test_config_file_is_ascii(self):
-        # Default webhook messages contain emoji; the file must still read
-        # under any encoding (Windows cp1252 default, older versions).
+        # Non-ASCII text the user types must still read back under any
+        # encoding (Windows cp1252 default, older versions).
         cfg = ConfigManager(config_dir=self.dir)
-        cfg.save()
+        cfg.set("notifications", "webhook_recovery_msg", "Caf\u00e9 cam back")
         with open(cfg.config_path, "rb") as f:
             f.read().decode("ascii")  # raises if any non-ASCII byte was written
         with open(cfg.config_path, encoding="cp1252") as f:
-            self.assertIn(r"\u2705 Stream recovered", f.read())
+            self.assertIn(r"Caf\u00e9 cam back", f.read())
+
+    def test_old_emoji_default_messages_replaced(self):
+        with open(os.path.join(self.dir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"notifications": {
+                "webhook_recovery_msg": "\u2705 Stream recovered ({bitrate} kbps avg)",
+                "webhook_low_bitrate_msg": "\u26a0\ufe0f custom text kept",
+            }}, f)
+        cfg = ConfigManager(config_dir=self.dir)
+        self.assertEqual(cfg.get("notifications", "webhook_recovery_msg"),
+                         "{stream}: stream recovered ({bitrate} kbps avg)")
+        self.assertEqual(cfg.get("notifications", "webhook_low_bitrate_msg"), "\u26a0\ufe0f custom text kept")
+
+    def test_exported_preset_has_no_secrets_and_load_keeps_mine(self):
+        cfg = ConfigManager(config_dir=self.dir)
+        with cfg.batch():
+            cfg.set("obs", "password", "mine-pw")
+            cfg.set("notifications", "webhook_url", "https://hooks.example/mine")
+            cfg.set("srs", "auth_token", "mine-token")
+            cfg.set("overlay", "api_token", "mine-api")
+            cfg.set("obs", "port", 4460)
+        cfg.save_preset("Share")
+        out = os.path.join(self.dir, "shared.json")
+        cfg.export_preset("Share", out)
+        with open(out, encoding="utf-8") as f:
+            text = f.read()
+        for secret in ("mine-pw", "hooks.example/mine", "mine-token", "mine-api"):
+            self.assertNotIn(secret, text)
+        self.assertIn('"port": 4460', text)
+        # Someone else imports it: their own secrets survive the load
+        other = ConfigManager(config_dir=os.path.join(self.dir, "other"))
+        with other.batch():
+            other.set("obs", "password", "theirs-pw")
+            other.set("overlay", "api_token", "theirs-api")
+        other.import_preset(out, "Shared")
+        self.assertTrue(other.load_preset("Shared"))
+        self.assertEqual(other.get("obs", "port"), 4460)
+        self.assertEqual(other.get("obs", "password"), "theirs-pw")
+        self.assertEqual(other.get("overlay", "api_token"), "theirs-api")
 
     def test_locked_config_does_not_raise(self):
         # Windows: os.replace fails while another program holds the file

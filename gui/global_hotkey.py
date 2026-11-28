@@ -1,15 +1,12 @@
 """
-System-wide hotkey for the manual override toggle.
+System-wide hotkey for the auto-switch toggle.
 
-The old implementation used QShortcut with ApplicationShortcut context, which
-only fires while a Stream Guardian window has keyboard focus, so it did
-nothing while the streamer was in OBS or a game.
-
-On Windows this registers the key with RegisterHotKey (thread-level, hwnd
+A QShortcut only fires while a Stream Guardian window has keyboard focus,
+which is useless while the streamer is in OBS or a game. On Windows this registers the key with RegisterHotKey (thread-level, hwnd
 NULL, so it survives the main window's native handle being recreated when
 "Always on top" is toggled) and picks up WM_HOTKEY through a Qt native event
 filter. If registration fails (another app owns the combo, or the key has no
-mapping) it falls back to the old focus-only QShortcut and reports why.
+mapping) it falls back to a focus-only QShortcut and reports why.
 """
 import sys
 import time
@@ -95,14 +92,18 @@ class GlobalHotkey(QObject):
         self._focus_widget = focus_widget  # owner for the QShortcut fallback
         self._registered_win = False
         self._filter = None
+        self.status, self.status_ok = "", True
         self._shortcut = None
         self._last_fire = 0.0
 
     def register(self, seq_str: str) -> str:
-        """(Re)register the hotkey. Returns a log line describing the result."""
+        """(Re)register the hotkey. Returns a log line describing the result;
+        self.status is a short version for the Settings page and
+        self.status_ok says whether it works system-wide."""
         self.unregister()
+        self.status, self.status_ok = "", True
         if not seq_str or QKeySequence(seq_str).isEmpty():
-            return "Override hotkey: none set"
+            return "Auto-switch hotkey: none set"
 
         if sys.platform == "win32":
             parsed = qt_sequence_to_win(seq_str)
@@ -115,14 +116,17 @@ class GlobalHotkey(QObject):
                     self._registered_win = True
                     self._filter = _WinHotkeyFilter(self._fire)
                     QApplication.instance().installNativeEventFilter(self._filter)
-                    return f"Override hotkey registered system-wide: {seq_str}"
+                    self.status = "Works system-wide"
+                    return f"Auto-switch hotkey registered system-wide: {seq_str}"
                 reason = "already in use by another application"
             self._register_fallback(seq_str)
-            return (f"Override hotkey '{seq_str}' could not be registered system-wide ({reason}); "
+            self.status, self.status_ok = f"Only works while Stream Guardian has focus: {reason}", False
+            return (f"Auto-switch hotkey '{seq_str}' could not be registered system-wide ({reason}); "
                     "it will only work while Stream Guardian has focus")
 
         self._register_fallback(seq_str)
-        return f"Override hotkey registered (works while Stream Guardian has focus): {seq_str}"
+        self.status = "Works while Stream Guardian has focus (system-wide needs Windows)"
+        return f"Auto-switch hotkey registered (works while Stream Guardian has focus): {seq_str}"
 
     def _register_fallback(self, seq_str: str):
         self._shortcut = QShortcut(QKeySequence(seq_str), self._focus_widget)

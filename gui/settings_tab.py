@@ -5,14 +5,20 @@ Includes source visibility mode, audio alerts, webhook templates, hotkey config.
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
     QGroupBox, QPushButton, QLineEdit, QSpinBox, QDoubleSpinBox,
-    QCheckBox, QComboBox, QListWidget, QListWidgetItem, QScrollArea,
+    QCheckBox, QComboBox, QListWidget, QScrollArea, QKeySequenceEdit,
     QFrame, QFileDialog, QAbstractItemView, QMessageBox, QSlider,
     QStackedWidget, QRadioButton, QButtonGroup, QTextEdit,
-    QInputDialog, QTableWidget, QTableWidgetItem, QHeaderView, QApplication,
+    QInputDialog, QTableWidget, QHeaderView, QApplication, QTabWidget, QSizePolicy,
 )
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QUrl
+from PyQt6.QtGui import QKeySequence, QDesktopServices
 
-from config_manager import APP_NAME, APP_INTERNAL_NAME
+import os
+import secrets
+from pathlib import Path
+from config_manager import APP_NAME, APP_INTERNAL_NAME, DEFAULT_CONFIG, comparable
+from ui_logic import suggest_thresholds
+from ingest_backends import BACKENDS, FIELDS, NOTES, TEMPLATES
 import autostart
 
 # Groups whose settings belong to the stream picked in the Streams selector
@@ -36,6 +42,12 @@ def _file_picker_row(label_text: str, line_edit: QLineEdit, parent: QWidget) -> 
 
     btn.clicked.connect(_browse)
     row.addWidget(btn)
+    play = QPushButton("Play")
+    play.setToolTip("Hear this sound at the alert volume")
+    play.clicked.connect(lambda: parent.preview_sound(line_edit.text().strip()))
+    play.setEnabled(bool(line_edit.text().strip()))
+    line_edit.textChanged.connect(lambda t: play.setEnabled(bool(t.strip())))
+    row.addWidget(play)
     return row
 
 
@@ -84,6 +96,7 @@ class ProtectionModeWidget(QWidget):
         source_page = QWidget()
         source_layout = QGridLayout(source_page)
         source_layout.setContentsMargins(0, 0, 0, 0)
+        source_layout.setColumnStretch(1, 1)
 
         source_layout.addWidget(QLabel("Scene:"), 0, 0)
         self.source_scene_combo = QComboBox()
@@ -108,15 +121,29 @@ class ProtectionModeWidget(QWidget):
         layout.addWidget(self.stack)
 
         # Connect mode switch
-        self.rb_scene.toggled.connect(lambda checked: self.stack.setCurrentIndex(0 if checked else 1))
+        self.rb_scene.toggled.connect(lambda checked: self._show_page(0 if checked else 1))
+        self._show_page(0)
+
+    def _show_page(self, index: int):
+        """QStackedWidget sizes itself to its largest page; ignoring the hidden
+        page's size stops the one-line Scene page reserving the space of the
+        four-row Source page."""
+        for i in range(self.stack.count()):
+            if i == index:
+                self.stack.widget(i).setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            else:
+                self.stack.widget(i).setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.stack.setCurrentIndex(index)
+        self.stack.adjustSize()
 
     def update_scene_combos(self, scenes: list):
         for combo in [self.scene_combo, self.source_scene_combo]:
             current = combo.currentText()
             combo.clear()
             combo.addItems(scenes)
-            if current:
-                combo.setCurrentText(current)
+            # Keep an empty choice empty: otherwise the first OBS scene would
+            # quietly become the target on the next Apply
+            combo.setCurrentText(current)
 
     def update_source_combo(self, sources: list):
         current = self.source_name_combo.currentText()
@@ -131,6 +158,8 @@ class SettingsTab(QWidget):
     request_sources = pyqtSignal(str, str)  # scene_name, state_key (for routing response)
     # Emitted from the webhook test thread; delivered on the GUI thread
     _webhook_test_result = pyqtSignal(bool, str)
+    request_setup_check = pyqtSignal()
+    request_play = pyqtSignal(str, int)  # file, volume 0-100
 
     def __init__(self, config_manager, parent=None):
         """config_manager: the ConfigManager. Per-stream fields read and write
@@ -138,10 +167,20 @@ class SettingsTab(QWidget):
         super().__init__(parent)
         self.cfg = config_manager
         self.view = self.cfg.stream_view(self.cfg.streams()[0]["id"])
+        # Edits to another stream were kept in config when switching streams
+        # but not applied yet, so they count as unapplied too
+        self._carried_edits = False
         self._build_ui()
         self._refresh_stream_combo()
         self._load_from_config()
         self._webhook_test_result.connect(self._show_webhook_test_result)
+        # Dirty check: cheap (a form-to-dict pass), so a timer beats wiring
+        # every widget's change signal. Runs only while the tab is visible.
+        self._dirty_timer = QTimer(self)
+        self._dirty_timer.setInterval(500)
+        self._dirty_timer.timeout.connect(self._update_dirty)
+        # Once a change is announced, everything in config is in effect
+        self.settings_changed.connect(self._on_announced)
 
     def _build_ui(self):
         scroll = QScrollArea()
@@ -173,9 +212,9 @@ class SettingsTab(QWidget):
         self.btn_remove_stream = b
         sg.addLayout(row)
         note = QLabel(
-            "Groups marked \"(this stream)\" belong to the stream picked here; every stream has "
-            "its own ingest settings, thresholds and protection actions. Everything else is shared. "
-            "Switching streams keeps your edits; click Apply Settings to put them into effect."
+            "Groups marked \"(this stream)\" (on the Stream, Protection and Alerts tabs) belong to "
+            "the stream picked here; everything else is shared. Switching streams keeps your edits; "
+            "click Apply Settings to put them into effect."
         )
         note.setProperty("dim", True)
         note.setWordWrap(True)
@@ -187,33 +226,55 @@ class SettingsTab(QWidget):
         srs_group = QGroupBox("Ingest Server API Connection" + STREAM_TAG)
         srs_layout = QGridLayout()
 
-        # -- Backend selector at top --
-        self.srs_backend = QComboBox()
-        self.srs_backend.addItems(["oryx", "mediamtx", "generic"])
-        self.srs_backend.setToolTip(
-            "Select your ingest server backend:\n\n"
-            "  Oryx — Oryx/SRS media server (/api/v1/streams/)\n"
-            "  MediaMTX — MediaMTX relay server (/v3/paths/get/<name>)\n"
-            "  Generic — Custom JSON endpoint with configurable key"
+        # -- Template and backend at the top --
+        self.srs_template = QComboBox()
+        self.srs_template.addItem("Fill in for a server type...", None)
+        for name, values in TEMPLATES:
+            self.srs_template.addItem(name, values)
+        self.srs_template.setToolTip(
+            "Fills in the backend and the usual address for that server.\n"
+            "Check the address and stream name afterwards, then Apply."
         )
-        self.srs_backend.currentTextChanged.connect(self._on_backend_changed)
-        srs_layout.addWidget(QLabel("Backend:"), 0, 0)
-        srs_layout.addWidget(self.srs_backend, 0, 1)
+        self.srs_template.activated.connect(self._apply_template)
+        srs_layout.addWidget(QLabel("Template:"), 0, 0)
+        srs_layout.addWidget(self.srs_template, 0, 1)
 
-        # -- Note label --
-        self.srs_note = QLabel(
-            "These fields configure the HTTP API connection, not the ingest URL.\n"
-            "The API URL is built as: http(s)://Host:Port/APIPath"
-        )
+        self.srs_backend = QComboBox()
+        for backend_id, label in BACKENDS:
+            self.srs_backend.addItem(label, backend_id)
+        self.srs_backend.setToolTip("Which kind of server receives this stream")
+        self.srs_backend.currentIndexChanged.connect(
+            lambda _i: self._on_backend_changed(self.srs_backend.currentData()))
+        srs_layout.addWidget(QLabel("Backend:"), 1, 0)
+        srs_layout.addWidget(self.srs_backend, 1, 1)
+
+        self.srs_note = QLabel()
         self.srs_note.setProperty("dim", True)
         self.srs_note.setWordWrap(True)
-        srs_layout.addWidget(self.srs_note, 1, 0, 1, 2)
+        srs_layout.addWidget(self.srs_note, 2, 0, 1, 2)
+
+        self.srs_stats_url = QLineEdit()
+        self.srs_stats_url.setPlaceholderText("e.g. http://localhost:8181/stats")
+        self.srs_stats_url.setToolTip(
+            "The full address of the server's stats page, as you'd open it in a browser.\n"
+            "Treated like a password in exported presets and diagnostics, because\n"
+            "a BELABOX cloud stats URL contains your stream key."
+        )
+        self.srs_receiver_id = QLineEdit()
+        self.srs_receiver_id.setPlaceholderText("e.g. 0.0.0.0:1234")
+        self.srs_receiver_id.setToolTip("Nimble's SRT receiver: its listener address and port")
+        self.srs_multipath = QCheckBox("Bonded (multipath) input")
+        self.srs_multipath.setToolTip(
+            "For bonded RIST inputs: uses the combined payload bitrate and weights\n"
+            "round-trip time by each path's traffic, so a weak path carrying little\n"
+            "traffic doesn't count as a problem."
+        )
 
         self.srs_host = QLineEdit()
         self.srs_host.setPlaceholderText("e.g. mainframe  or  192.168.1.50")
         self.srs_host.setToolTip(
             "Hostname or IP of your ingest server.\n"
-            "Just the hostname — no protocol prefix (no http://).\n\n"
+            "Just the hostname, with no protocol prefix (no http://).\n\n"
             "Examples:\n"
             "  mainframe\n"
             "  192.168.1.50\n"
@@ -225,9 +286,9 @@ class SettingsTab(QWidget):
         self.srs_port.setToolTip(
             "HTTP API port.\n\n"
             "Common values:\n"
-            "  2022 — Oryx default\n"
-            "  1985 — SRS standalone\n"
-            "  9997 — MediaMTX default API port"
+            "  2022: Oryx default\n"
+            "  1985: SRS standalone\n"
+            "  9997: MediaMTX default API port"
         )
 
         self.srs_ssl = QCheckBox("Use HTTPS")
@@ -243,30 +304,33 @@ class SettingsTab(QWidget):
         )
 
         self.srs_token = QLineEdit()
-        self.srs_token.setPlaceholderText("Bearer token (optional)")
+        self.srs_token.setPlaceholderText("optional")
         self.srs_token.setEchoMode(QLineEdit.EchoMode.Password)
         self.srs_token.setToolTip(
-            "API bearer token for authentication.\n\n"
-            "Oryx: find in dashboard → System → API Secret.\n"
-            "MediaMTX/Generic: leave empty if no auth required."
+            "Credentials for the stats API, if it needs any.\n\n"
+            "Oryx: the API Secret from its dashboard (System > API Secret).\n"
+            "irl-srt-server: the API key from sls.conf.\n"
+            "MediaMTX, Node-Media-Server: user:password for a protected API.\n"
+            "A value without a colon is sent as a bearer token.\n"
+            "Leave empty when the API is open."
         )
 
         self.srs_app = QLineEdit()
         self.srs_app.setPlaceholderText("e.g. live")
         self.srs_app.setToolTip(
-            "The SRS application name to monitor (Oryx only).\n\n"
-            "This matches the 'app' in your RTMP URL:\n"
-            "  rtmp://server/live/streamkey  →  app = 'live'\n"
-            "  rtmp://server/myapp/stream  →  app = 'myapp'"
+            "The application part of the publish URL:\n"
+            "  rtmp://server/live/streamkey  ->  application 'live'\n"
+            "(Oryx, nginx-rtmp, Node-Media-Server, Nimble)"
         )
 
         self.srs_stream = QLineEdit()
         self.srs_stream.setPlaceholderText("e.g. MyStream  (empty = any stream)")
         self.srs_stream.setToolTip(
-            "Stream name/path to monitor.\n\n"
-            "Oryx: stream name as it appears in SRS stats.\n"
-            "MediaMTX: path name (e.g. 'PixieMainCam').\n\n"
-            "Leave empty to monitor the first active stream."
+            "Which stream to watch:\n"
+            "  Oryx: the stream name; MediaMTX: the path name\n"
+            "  SRT Live Server, BELABOX: the stream ID (e.g. publish/live/feed1)\n"
+            "  nginx-rtmp, Node-Media-Server, Nimble: the stream key\n\n"
+            "Oryx, MediaMTX and SRT Live Server: empty watches the first live stream."
         )
 
         self.srs_poll = QSpinBox()
@@ -314,25 +378,29 @@ class SettingsTab(QWidget):
         # Labels we'll need references to for show/hide
         self._srs_labels = {}
 
-        row = 2  # rows 0-1 are backend selector and note
+        row = 3  # rows 0-2 are template, backend and note
+        self._srs_fields = {}
         for label_text, widget, key in [
             ("Host:", self.srs_host, "host"),
             ("API Port:", self.srs_port, "port"),
             ("", self.srs_ssl, "ssl"),
             ("API Path:", self.srs_api_path, "api_path"),
+            ("Stats URL:", self.srs_stats_url, "stats_url"),
             ("API Token:", self.srs_token, "token"),
             ("Stream App:", self.srs_app, "app"),
             ("Stream Name:", self.srs_stream, "stream"),
+            ("SRT Receiver:", self.srs_receiver_id, "receiver_id"),
+            ("", self.srs_multipath, "multipath"),
             ("Poll Interval:", self.srs_poll, "poll"),
             ("", self.srs_raw_bitrate, "raw"),
             ("Raw Avg Window:", self.srs_raw_window, "raw_window"),
             ("Bitrate JSON Key:", self.srs_generic_key, "generic_key"),
         ]:
-            if label_text:
-                lbl = QLabel(label_text)
-                lbl.setToolTip(widget.toolTip())
-                srs_layout.addWidget(lbl, row, 0)
-                self._srs_labels[key] = lbl
+            lbl = QLabel(label_text)
+            lbl.setToolTip(widget.toolTip())
+            srs_layout.addWidget(lbl, row, 0)
+            self._srs_labels[key] = lbl
+            self._srs_fields[key] = widget
             srs_layout.addWidget(widget, row, 1)
             row += 1
 
@@ -354,14 +422,14 @@ class SettingsTab(QWidget):
         self.obs_port.setToolTip(
             "OBS WebSocket server port.\n"
             "Default: 4455 (OBS 28+ built-in WebSocket)\n\n"
-            "Check: OBS → Tools → WebSocket Server Settings"
+            "Check: OBS > Tools > WebSocket Server Settings"
         )
         self.obs_password = QLineEdit()
         self.obs_password.setPlaceholderText("Leave empty if no password set in OBS")
         self.obs_password.setEchoMode(QLineEdit.EchoMode.Password)
         self.obs_password.setToolTip(
             "WebSocket authentication password.\n"
-            "Set in OBS → Tools → WebSocket Server Settings.\n"
+            "Set in OBS > Tools > WebSocket Server Settings.\n"
             "Leave empty if authentication is disabled."
         )
         self.obs_reconnect = QSpinBox()
@@ -434,18 +502,32 @@ class SettingsTab(QWidget):
             thresh_layout.addWidget(lbl, i, 0)
             thresh_layout.addWidget(widget, i, 1)
 
+        # Live numbers from this stream to pick thresholds against
+        helper = QHBoxLayout()
+        self.lbl_live = QLabel("Live: no data from this stream yet")
+        self.lbl_live.setProperty("dim", True)
+        self.lbl_live.setWordWrap(True)
+        self.btn_suggest = QPushButton("Suggest")
+        self.btn_suggest.setEnabled(False)
+        self.btn_suggest.setToolTip("Needs at least a minute of this stream running normally")
+        self.btn_suggest.clicked.connect(self._suggest_thresholds)
+        helper.addWidget(self.lbl_live, stretch=1)
+        helper.addWidget(self.btn_suggest)
+        thresh_layout.addLayout(helper, 6, 0, 1, 2)
+        self._suggestion = None
+
         thresh_group.setLayout(thresh_layout)
         main_layout.addWidget(thresh_group)
 
         # === False Positive Mitigation ===
         # Adaptive encoders (Moblin SRT, x264 capped CRF, etc.) legitimately
-        # drop their bitrate on dark or static scenes — that's not a network
+        # drop their bitrate on dark or static scenes, and that's not a network
         # problem. These options help Stream Guardian tell the difference.
         fp_group = QGroupBox("False Positive Mitigation (Adaptive Bitrate)" + STREAM_TAG)
         fp_layout = QGridLayout()
 
         self.fp_trust_offline = QCheckBox(
-            "Only trigger DISCONNECTED when the ingest server reports the stream is offline"
+            "Only treat the stream as disconnected when the ingest server reports it offline"
         )
         self.fp_trust_offline.setToolTip(
             "RECOMMENDED. When enabled, the disconnect state is driven by\n"
@@ -457,6 +539,16 @@ class SettingsTab(QWidget):
             "Disable to fall back to the legacy bitrate-only behaviour."
         )
 
+        self.fp_wait_first = QCheckBox("Wait for the stream to go live before protecting it")
+        self.fp_wait_first.setToolTip(
+            "RECOMMENDED. Until the ingest server first reports this stream live,\n"
+            "it shows as \"Waiting for stream\": OBS isn't switched, no alerts are\n"
+            "sent and no drop is counted. So Stream Guardian can run before the\n"
+            "show without sending OBS to your BRB scene.\n\n"
+            "Once the stream has been live, a drop is protected as usual.\n"
+            "Rehearsals work while waiting."
+        )
+
         self.fp_floor = QSpinBox()
         self.fp_floor.setRange(0, 100000)
         self.fp_floor.setSuffix(" kbps")
@@ -466,7 +558,7 @@ class SettingsTab(QWidget):
             "this value AND the stream is stable (see Stability CV below),\n"
             "the LOW BITRATE trigger is suppressed.\n\n"
             "Set this to your encoder's expected static-scene minimum.\n"
-            "For a 3000 kbps target with adaptive bitrate, 500–800 kbps\n"
+            "For a 3000 kbps target with adaptive bitrate, 500 to 800 kbps\n"
             "is typical. Set to 0 to disable this check entirely."
         )
 
@@ -476,7 +568,7 @@ class SettingsTab(QWidget):
         self.fp_cv.setDecimals(2)
         self.fp_cv.setToolTip(
             "Stability threshold expressed as coefficient of variation\n"
-            "(standard deviation ÷ mean) over the averaging window.\n\n"
+            "(standard deviation / mean) over the averaging window.\n\n"
             "A real network problem produces erratic bitrate (high CV).\n"
             "An encoder coasting on a static scene produces a smooth low\n"
             "plateau (low CV). Below this value, the stream is considered\n"
@@ -486,34 +578,36 @@ class SettingsTab(QWidget):
         )
 
         fp_layout.addWidget(self.fp_trust_offline, 0, 0, 1, 2)
-        fp_layout.addWidget(QLabel("Adaptive Bitrate Floor:"), 1, 0)
-        fp_layout.addWidget(self.fp_floor, 1, 1)
-        fp_layout.addWidget(QLabel("Stability CV Threshold:"), 2, 0)
-        fp_layout.addWidget(self.fp_cv, 2, 1)
+        fp_layout.addWidget(self.fp_wait_first, 1, 0, 1, 2)
+        fp_layout.addWidget(QLabel("Adaptive Bitrate Floor:"), 2, 0)
+        fp_layout.addWidget(self.fp_floor, 2, 1)
+        fp_layout.addWidget(QLabel("Stability CV Threshold:"), 3, 0)
+        fp_layout.addWidget(self.fp_cv, 3, 1)
 
         fp_help = QLabel(
             "Tip: With Moblin or any SRT/RIST adaptive source, leave\n"
-            "“trust ingest offline” enabled and set the floor a few hundred\n"
-            "kbps below your normal minimum. Keep the bitrate “Disconnect\n"
-            "Threshold” above as a fallback for backends that don't reliably\n"
+            "\"trust ingest offline\" enabled and set the floor a few hundred\n"
+            "kbps below your normal minimum. Keep the bitrate \"Disconnect\n"
+            "Threshold\" above as a fallback for backends that don't reliably\n"
             "report offline status."
         )
         fp_help.setProperty("dim", True)
         fp_help.setWordWrap(True)
-        fp_layout.addWidget(fp_help, 3, 0, 1, 2)
+        fp_layout.addWidget(fp_help, 4, 0, 1, 2)
 
         fp_group.setLayout(fp_layout)
         main_layout.addWidget(fp_group)
 
         # === SRT Link Quality (MediaMTX) ===
-        link_group = QGroupBox("SRT Link Quality (MediaMTX backend, SRT publishers)" + STREAM_TAG)
+        link_group = QGroupBox("SRT / RIST Link Quality" + STREAM_TAG)
         link_layout = QGridLayout()
 
-        self.link_enabled = QCheckBox("Read SRT link stats (packet loss, round-trip time)")
+        self.link_enabled = QCheckBox("Read link stats (packet loss, round-trip time)")
         self.link_enabled.setToolTip(
-            "Reads the publisher's SRT connection stats from MediaMTX\n"
-            "(/v3/srtconns/get/<id>) on every poll and shows them on the\n"
-            "dashboard. Only applies when the stream arrives over SRT."
+            "Reads the publisher's link stats where the server reports them and\n"
+            "shows them on the dashboard: MediaMTX (SRT publishers), Nimble and\n"
+            "RIST give packet loss and round-trip time; SRT Live Server and\n"
+            "BELABOX give round-trip time only."
         )
         self.link_max_loss = QDoubleSpinBox()
         self.link_max_loss.setRange(0.0, 100.0)
@@ -522,7 +616,7 @@ class SettingsTab(QWidget):
         self.link_max_loss.setSuffix(" %")
         self.link_max_loss.setSpecialValueText("Off")
         self.link_max_loss.setToolTip(
-            "Enter LOW BITRATE protection when packet loss over the averaging\n"
+            "Enter low-bitrate protection when packet loss over the averaging\n"
             "window goes above this. Loss here counts packets SRT had to\n"
             "re-request, so it rises before the picture actually breaks up.\n"
             "0 = off. Watch the dashboard on a good day to pick a value."
@@ -533,22 +627,35 @@ class SettingsTab(QWidget):
         self.link_max_rtt.setSuffix(" ms")
         self.link_max_rtt.setSpecialValueText("Off")
         self.link_max_rtt.setToolTip(
-            "Enter LOW BITRATE protection when the smoothed round-trip time\n"
+            "Enter low-bitrate protection when the smoothed round-trip time\n"
             "goes above this. Keep it well under your SRT latency setting.\n"
             "0 = off."
+        )
+        self.link_rtt_disc = QSpinBox()
+        self.link_rtt_disc.setRange(0, 30000)
+        self.link_rtt_disc.setSingleStep(250)
+        self.link_rtt_disc.setSuffix(" ms")
+        self.link_rtt_disc.setSpecialValueText("Off")
+        self.link_rtt_disc.setToolTip(
+            "Treat the stream as disconnected when the round-trip time goes above\n"
+            "this: a link that slow isn't delivering usable video even if some\n"
+            "bytes still arrive. Set it above Max Round-Trip Time. 0 = off."
         )
         link_layout.addWidget(self.link_enabled, 0, 0, 1, 2)
         link_layout.addWidget(QLabel("Max Packet Loss:"), 1, 0)
         link_layout.addWidget(self.link_max_loss, 1, 1)
         link_layout.addWidget(QLabel("Max Round-Trip Time:"), 2, 0)
         link_layout.addWidget(self.link_max_rtt, 2, 1)
+        link_layout.addWidget(QLabel("Disconnected Above:"), 3, 0)
+        link_layout.addWidget(self.link_rtt_disc, 3, 1)
         link_help = QLabel(
-            "Both limits use the same grace period, recovery delay and cooldown "
-            "as the bitrate thresholds."
+            "Max Packet Loss and Max Round-Trip Time trigger low-bitrate protection; Disconnected "
+            "Above triggers disconnect protection. All use the same grace period, recovery delay "
+            "and cooldown as the bitrate thresholds."
         )
         link_help.setProperty("dim", True)
         link_help.setWordWrap(True)
-        link_layout.addWidget(link_help, 3, 0, 1, 2)
+        link_layout.addWidget(link_help, 4, 0, 1, 2)
         link_group.setLayout(link_layout)
         main_layout.addWidget(link_group)
 
@@ -586,6 +693,7 @@ class SettingsTab(QWidget):
         ov_help.setProperty("dim", True)
         ov_help.setWordWrap(True)
         ov_layout.addWidget(ov_help)
+        self._scene_names = []  # from OBS, for the scene pickers in this table
         self.overrides_table = QTableWidget(0, 3)
         self.overrides_table.setHorizontalHeaderLabels(["When on scene", "Low bitrate scene", "Disconnect scene"])
         self.overrides_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -603,6 +711,58 @@ class SettingsTab(QWidget):
         ov_layout.addLayout(ov_btns)
         ov_group.setLayout(ov_layout)
         main_layout.addWidget(ov_group)
+
+        # === Backup feed ===
+        backup_group = QGroupBox("Backup Feed" + STREAM_TAG)
+        bl = QGridLayout()
+        self.backup_stream = QComboBox()
+        self.backup_stream.setToolTip(
+            "Another stream that can stand in for this one, for example a second\n"
+            "encoder or a different connection carrying the same camera."
+        )
+        self.backup_scene = QComboBox()
+        self.backup_scene.setEditable(True)
+        self.backup_scene.setToolTip("The OBS scene that shows the backup feed")
+        self.backup_on_low = QCheckBox("Also switch to the backup on low bitrate")
+        self.backup_on_low.setToolTip(
+            "Off: the backup is used only when this stream is disconnected; low\n"
+            "bitrate runs the normal Low Bitrate action. On: low bitrate uses the\n"
+            "backup too, while the backup is healthy."
+        )
+        self.lbl_backup_role = QLabel()
+        self.lbl_backup_role.setWordWrap(True)
+        self.lbl_backup_role.setStyleSheet("color: #e0a030;")
+        backup_help = QLabel(
+            "While this stream is down and the backup is live and healthy, OBS shows the backup "
+            "scene instead of the Disconnect action. If the backup drops too, the normal action "
+            "takes over. The backup stream only monitors: it switches nothing and sends no "
+            "alerts of its own."
+        )
+        backup_help.setProperty("dim", True)
+        backup_help.setWordWrap(True)
+        bl.addWidget(QLabel("Backup stream:"), 0, 0)
+        bl.addWidget(self.backup_stream, 0, 1)
+        bl.addWidget(QLabel("Backup scene:"), 1, 0)
+        bl.addWidget(self.backup_scene, 1, 1)
+        bl.addWidget(self.backup_on_low, 2, 0, 1, 2)
+        bl.addWidget(self.lbl_backup_role, 3, 0, 1, 2)
+        bl.addWidget(backup_help, 4, 0, 1, 2)
+        bl.setColumnStretch(1, 1)
+        backup_group.setLayout(bl)
+        main_layout.addWidget(backup_group)
+
+        # === When to protect ===
+        when_group = QGroupBox("When to Protect")
+        wl2 = QVBoxLayout()
+        self.only_while_streaming = QCheckBox("Only while OBS is streaming")
+        self.only_while_streaming.setToolTip(
+            "Before you start streaming and after you stop, Stream Guardian\n"
+            "switches nothing and shows streams as \"Paused\". Stopping the stream\n"
+            "during an outage puts your scene back. Rehearsals still work."
+        )
+        wl2.addWidget(self.only_while_streaming)
+        when_group.setLayout(wl2)
+        main_layout.addWidget(when_group)
 
         # === Transitions ===
         trans_group = QGroupBox("OBS Transitions")
@@ -651,19 +811,33 @@ class SettingsTab(QWidget):
         main_layout.addWidget(wl_group)
 
         # === Override Hotkey ===
-        hotkey_group = QGroupBox("Manual Override Hotkey")
-        hotkey_layout = QHBoxLayout()
-        hotkey_layout.addWidget(QLabel("Toggle Hotkey:"))
-        self.hotkey_edit = QLineEdit()
-        self.hotkey_edit.setPlaceholderText("e.g. Ctrl+Shift+F12")
+        hotkey_group = QGroupBox("Auto-Switch Hotkey")
+        hotkey_layout = QGridLayout()
+        hotkey_layout.addWidget(QLabel("Toggle hotkey:"), 0, 0)
+        self.hotkey_edit = QKeySequenceEdit()
+        self.hotkey_edit.setMaximumSequenceLength(1)
+        self.hotkey_edit.setClearButtonEnabled(True)
         self.hotkey_edit.setToolTip(
-            "System-wide keyboard shortcut to toggle auto-switching on/off,\n"
-            "including while OBS or a game has focus (Windows).\n"
-            "Use format: Ctrl+Shift+F12, Alt+F9, etc.\n"
-            "Takes effect when you click Apply Settings.\n"
+            "Click here, then press the key combination (for example Ctrl+Shift+F12).\n"
+            "It turns auto-switch on and off system-wide, including while OBS\n"
+            "or a game has focus (Windows). Takes effect when you click Apply Settings.\n"
             "The Log tab says if another app already owns the combination."
         )
-        hotkey_layout.addWidget(self.hotkey_edit, stretch=1)
+        hotkey_layout.addWidget(self.hotkey_edit, 0, 1)
+        self.lbl_hotkey_status = QLabel()
+        self.lbl_hotkey_status.setWordWrap(True)
+        hotkey_layout.addWidget(self.lbl_hotkey_status, 2, 0, 1, 2)
+        hotkey_layout.addWidget(QLabel("Remind me when off for:"), 1, 0)
+        self.reminder_min = QSpinBox()
+        self.reminder_min.setRange(0, 240)
+        self.reminder_min.setSuffix(" min")
+        self.reminder_min.setSpecialValueText("Never")
+        self.reminder_min.setToolTip(
+            "Shows a tray notification when auto-switch has been off this long,\n"
+            "and again at the same interval until it's back on."
+        )
+        hotkey_layout.addWidget(self.reminder_min, 1, 1, Qt.AlignmentFlag.AlignLeft)
+        hotkey_layout.setColumnStretch(1, 1)
         hotkey_group.setLayout(hotkey_layout)
         main_layout.addWidget(hotkey_group)
 
@@ -727,31 +901,41 @@ class SettingsTab(QWidget):
         webhook_layout.addWidget(QLabel("Message Templates (placeholders: {bitrate}, {stream}):"))
 
         self.webhook_low_msg = QLineEdit()
-        self.webhook_low_msg.setPlaceholderText(
-            "⚠️ Stream bitrate dropped below threshold ({bitrate} kbps avg)"
-        )
+        self.webhook_low_msg.setPlaceholderText(DEFAULT_CONFIG["notifications"]["webhook_low_bitrate_msg"])
         wlm_row = QHBoxLayout()
         wlm_row.addWidget(QLabel("Low Bitrate:"))
         wlm_row.addWidget(self.webhook_low_msg, stretch=1)
         webhook_layout.addLayout(wlm_row)
 
         self.webhook_disc_msg = QLineEdit()
-        self.webhook_disc_msg.setPlaceholderText(
-            "🔴 Stream disconnected ({bitrate} kbps avg)"
-        )
+        self.webhook_disc_msg.setPlaceholderText(DEFAULT_CONFIG["notifications"]["webhook_disconnect_msg"])
         wdm_row = QHBoxLayout()
         wdm_row.addWidget(QLabel("Disconnect:"))
         wdm_row.addWidget(self.webhook_disc_msg, stretch=1)
         webhook_layout.addLayout(wdm_row)
 
         self.webhook_recover_msg = QLineEdit()
-        self.webhook_recover_msg.setPlaceholderText(
-            "✅ Stream recovered ({bitrate} kbps avg)"
-        )
+        self.webhook_recover_msg.setPlaceholderText(DEFAULT_CONFIG["notifications"]["webhook_recovery_msg"])
         wrm_row = QHBoxLayout()
         wrm_row.addWidget(QLabel("Recovery:"))
         wrm_row.addWidget(self.webhook_recover_msg, stretch=1)
         webhook_layout.addLayout(wrm_row)
+
+        # Flood limit
+        lim_row = QHBoxLayout()
+        lim_row.addWidget(QLabel("At most"))
+        self.webhook_limit = QSpinBox()
+        self.webhook_limit.setRange(0, 100)
+        self.webhook_limit.setSpecialValueText("unlimited")
+        self.webhook_limit.setToolTip(
+            "Limits how many webhook messages are sent per 10 minutes (all streams together),\n"
+            "so a connection that keeps bouncing doesn't flood your channel. Skipped alerts\n"
+            "are counted and mentioned in the next message. 0 = no limit."
+        )
+        lim_row.addWidget(self.webhook_limit)
+        lim_row.addWidget(QLabel("messages per 10 minutes"))
+        lim_row.addStretch()
+        webhook_layout.addLayout(lim_row)
 
         # Test button
         btn_test_webhook = QPushButton("Send Test Notification")
@@ -760,6 +944,38 @@ class SettingsTab(QWidget):
 
         webhook_group.setLayout(webhook_layout)
         main_layout.addWidget(webhook_group)
+
+        # === Per-stream alert overrides ===
+        salert_group = QGroupBox("Alerts for This Stream (optional)" + STREAM_TAG)
+        sa = QVBoxLayout()
+        sa_help = QLabel(
+            "Leave a field blank to use the shared setting above. Useful with several streams, "
+            "e.g. a different sound when the side camera drops."
+        )
+        sa_help.setProperty("dim", True)
+        sa_help.setWordWrap(True)
+        sa.addWidget(sa_help)
+        self.alert_msg = {}
+        for key, label in (("low_bitrate", "Low bitrate message:"), ("disconnect", "Disconnect message:"),
+                           ("recovery", "Recovery message:")):
+            row = QHBoxLayout()
+            lbl = QLabel(label)
+            lbl.setMinimumWidth(150)
+            row.addWidget(lbl)
+            edit = QLineEdit()
+            edit.setPlaceholderText("(shared message)")
+            row.addWidget(edit, stretch=1)
+            sa.addLayout(row)
+            self.alert_msg[key] = edit
+        self.alert_sound = {}
+        for key, label in (("low_bitrate", "Low bitrate sound:"), ("disconnect", "Disconnect sound:"),
+                           ("recovery", "Recovery sound:")):
+            edit = QLineEdit()
+            edit.setPlaceholderText("(shared sound)")
+            sa.addLayout(_file_picker_row(label, edit, self))
+            self.alert_sound[key] = edit
+        salert_group.setLayout(sa)
+        main_layout.addWidget(salert_group)
 
         # === Graph Settings ===
         graph_group = QGroupBox("Graph Settings")
@@ -784,9 +1000,10 @@ class SettingsTab(QWidget):
         log_layout = QVBoxLayout()
 
         log_desc = QLabel(
-            "Log bitrate data to CSV for diagnosing connection issues and dropouts.\n"
-            "Format: timestamp, bitrate_kbps, avg_kbps, state — one row per poll interval.\n"
-            "Can also be toggled quickly from the dashboard."
+            "Record bitrate data to a CSV file (one per stream) for diagnosing connection issues.\n"
+            "One row per poll: timestamp, bitrate_kbps, avg_kbps, state, event, packet_loss_pct, "
+            "rtt_ms. Session summaries are added as rows too.\n"
+            "Can also be switched on and off from the dashboard."
         )
         log_desc.setProperty("dim", True)
         log_desc.setWordWrap(True)
@@ -800,14 +1017,18 @@ class SettingsTab(QWidget):
         self.log_dir = QLineEdit()
         self.log_dir.setPlaceholderText(f"Default: ~/{APP_INTERNAL_NAME}/logs")
         self.log_dir.setToolTip(
-            "Directory where CSV log files are saved.\n"
-            "Each session creates a new file:\n"
-            "  bitrate_20260227_143000.csv"
+            "Folder where CSV log files are saved. Each stream gets a new\n"
+            "file whenever logging starts, for example:\n"
+            "  bitrate_Main_20260227_143000.csv"
         )
         btn_browse_log = QPushButton("Browse...")
         btn_browse_log.clicked.connect(self._browse_log_dir)
+        btn_open_log = QPushButton("Open Folder")
+        btn_open_log.setToolTip("Open the folder the CSV files go to")
+        btn_open_log.clicked.connect(self._open_log_dir)
         dir_row.addWidget(self.log_dir, stretch=1)
         dir_row.addWidget(btn_browse_log)
+        dir_row.addWidget(btn_open_log)
         log_layout.addLayout(dir_row)
 
         log_group.setLayout(log_layout)
@@ -831,7 +1052,7 @@ class SettingsTab(QWidget):
         main_layout.addWidget(gui_group)
 
         # === Startup & Updates ===
-        start_group = QGroupBox("Startup & Updates")
+        start_group = QGroupBox("Startup && Updates")  # "&&": a single & is a Qt shortcut marker
         st = QVBoxLayout()
         self.start_with_windows = QCheckBox("Start with Windows (minimized to the system tray)")
         self.start_with_windows.setToolTip(
@@ -869,7 +1090,7 @@ class SettingsTab(QWidget):
         main_layout.addWidget(integ_group)
 
         # === Overlay ===
-        ovl_group = QGroupBox("Stream Overlay (OBS Browser Source)")
+        ovl_group = QGroupBox("Local Web Server: Overlay and Remote Control")
         ol = QGridLayout()
         self.overlay_enabled = QCheckBox("Serve a live status overlay")
         self.overlay_port = QSpinBox()
@@ -895,6 +1116,30 @@ class SettingsTab(QWidget):
         ovl_help.setProperty("dim", True)
         ovl_help.setWordWrap(True)
         ol.addWidget(ovl_help, 4, 0, 1, 3)
+
+        # Remote control API (same server and port)
+        self.api_enabled = QCheckBox("Allow remote control (Stream Deck, Streamer.bot, chat bots)")
+        self.api_enabled.setToolTip(
+            "Lets other programs turn auto-switch on/off and run tests by opening a URL.\n"
+            "Every command must include the token below, so a web page you visit can't\n"
+            "control Stream Guardian."
+        )
+        self.api_enabled.toggled.connect(self._on_api_toggled)
+        ol.addWidget(self.api_enabled, 5, 0, 1, 3)
+        ol.addWidget(QLabel("Token:"), 6, 0)
+        self.api_token = QLineEdit()
+        self.api_token.setReadOnly(True)
+        ol.addWidget(self.api_token, 6, 1)
+        btn_new_token = QPushButton("New Token")
+        btn_new_token.setToolTip("Make a new token (old URLs stop working)")
+        btn_new_token.clicked.connect(self._new_api_token)
+        ol.addWidget(btn_new_token, 6, 2)
+        self.api_examples = QTextEdit()
+        self.api_examples.setReadOnly(True)
+        self.api_examples.setMaximumHeight(130)
+        self.api_examples.setToolTip("Example URLs; GET or POST both work")
+        ol.addWidget(self.api_examples, 7, 0, 1, 3)
+        self.api_token.textChanged.connect(self._update_overlay_url)
         ovl_group.setLayout(ol)
         main_layout.addWidget(ovl_group)
 
@@ -905,55 +1150,135 @@ class SettingsTab(QWidget):
         btn_apply.clicked.connect(self._apply)
         btn_reset = QPushButton("Reset to Defaults")
         btn_reset.clicked.connect(self._reset_defaults)
+        btn_check = QPushButton("Check Setup Against OBS")
+        btn_check.setToolTip(
+            "Checks that every scene, source and transition in your settings exists in OBS.\n"
+            "Click Apply Settings first if you've just changed something."
+        )
+        btn_check.clicked.connect(self.request_setup_check.emit)
 
+        self.lbl_unapplied = QLabel("Unapplied changes")
+        self.lbl_unapplied.setStyleSheet("color: #e0a030; font-weight: bold;")
+        self.lbl_unapplied.setVisible(False)
+        self.btn_apply = btn_apply
+
+        btn_row.addWidget(btn_check)
         btn_row.addStretch()
+        btn_row.addWidget(self.lbl_unapplied)
         btn_row.addWidget(btn_reset)
         btn_row.addWidget(btn_apply)
-        main_layout.addLayout(btn_row)
 
-        main_layout.addStretch()
+        # === Sub-tabs ===
+        # The groups were built above in one column; move them onto pages.
+        # The stream selector sits above the tabs because per-stream groups
+        # are on both the Stream and Protection pages; the buttons sit below.
+        pages = [
+            ("Stream", [srs_group, thresh_group, fp_group, link_group]),
+            ("Protection", [low_group, disc_group, ov_group, backup_group, wl_group, when_group]),
+            ("OBS", [obs_group, trans_group, integ_group]),
+            ("Alerts", [audio_group, webhook_group, salert_group]),
+            ("App", [hotkey_group, start_group, ovl_group, log_group, graph_group, gui_group]),
+        ]
+        self.sub_tabs = QTabWidget()
+        self.sub_tabs.setDocumentMode(True)
+        for title, groups in pages:
+            page = QWidget()
+            page_layout = QVBoxLayout(page)
+            page_layout.setSpacing(16)
+            for g in groups:
+                page_layout.addWidget(g)  # re-parents out of the old column
+            page_layout.addStretch()
+            page_scroll = QScrollArea()
+            page_scroll.setWidgetResizable(True)
+            page_scroll.setFrameShape(QFrame.Shape.NoFrame)
+            page_scroll.setWidget(page)
+            self.sub_tabs.addTab(page_scroll, title)
+        container.deleteLater()
+        scroll.deleteLater()
 
-        scroll.setWidget(container)
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.addWidget(scroll)
+        outer.setContentsMargins(12, 12, 12, 12)
+        outer.setSpacing(10)
+        outer.addWidget(streams_group)
+        outer.addWidget(self.sub_tabs, stretch=1)
+        outer.addLayout(btn_row)
+
+    def show_page(self, title: str, stream_id: str = ""):
+        """Jump to a sub-tab (and stream), e.g. from a dashboard status click."""
+        for i in range(self.sub_tabs.count()):
+            if self.sub_tabs.tabText(i) == title:
+                self.sub_tabs.setCurrentIndex(i)
+        idx = self.stream_combo.findData(stream_id) if stream_id else -1
+        if idx >= 0:
+            self.stream_combo.setCurrentIndex(idx)
 
     # --- Backend visibility ---
 
     def _on_backend_changed(self, backend: str):
-        """Show/hide fields based on selected backend."""
-        is_oryx    = (backend == "oryx")
-        is_mtx     = (backend == "mediamtx")
-        is_generic = (backend == "generic")
-
-        # Oryx-only: Stream App, raw bitrate toggle
-        self.srs_app.setVisible(is_oryx)
-        if "app" in self._srs_labels:
-            self._srs_labels["app"].setVisible(is_oryx)
-        self.srs_raw_bitrate.setVisible(is_oryx)
-
-        # API Path: shown for Oryx and Generic, hidden for MediaMTX (auto-set)
-        self.srs_api_path.setVisible(not is_mtx)
-        if "api_path" in self._srs_labels:
-            self._srs_labels["api_path"].setVisible(not is_mtx)
-
-        # Generic-only: JSON key path
-        self.srs_generic_key.setVisible(is_generic)
-        if "generic_key" in self._srs_labels:
-            self._srs_labels["generic_key"].setVisible(is_generic)
-
-        # Auto-set sensible port defaults when switching
-        if is_mtx and self.srs_port.value() in (2022, 1985):
+        """Show the fields this backend uses, labelled its way."""
+        spec = FIELDS.get(backend, FIELDS["oryx"])
+        for key, widget in self._srs_fields.items():
+            shown = key == "poll" or key in spec
+            widget.setVisible(shown)
+            label = self._srs_labels[key]
+            label.setVisible(shown and bool(spec.get(key, label.text())))
+            if spec.get(key):
+                label.setText(spec[key])
+        self.srs_note.setText(NOTES.get(backend, ""))
+        self.srs_token.setPlaceholderText(
+            "user:password (optional)" if spec.get("token") == "API Login:" else "optional")
+        self.srs_stream.setPlaceholderText({
+            "oryx": "e.g. MyStream  (empty = any stream)",
+            "mediamtx": "e.g. MyStream  (empty = any stream)",
+            "sls": "e.g. publish/live/feed1  (empty = first publisher)",
+            "belabox": "the stream ID from your BELABOX account",
+        }.get(backend, "the stream key (required)"))
+        self.srs_stats_url.setPlaceholderText({
+            "sls": "e.g. http://localhost:8181/stats",
+            "belabox": "the stats URL from your BELABOX account",
+            "nginx": "e.g. http://localhost/stat",
+            "nms": "e.g. http://localhost:8000/api/streams",
+            "nimble": "e.g. http://localhost:8082",
+            "rist": "e.g. http://localhost:8681/stats",
+        }.get(backend, ""))
+        # Sensible port when switching between the host/port backends
+        if backend == "mediamtx" and self.srs_port.value() in (2022, 1985):
             self.srs_port.setValue(9997)
-        elif is_oryx and self.srs_port.value() == 9997:
+        elif backend == "oryx" and self.srs_port.value() == 9997:
             self.srs_port.setValue(2022)
+
+    def _apply_template(self, index: int):
+        values = self.srs_template.itemData(index)
+        self.srs_template.setCurrentIndex(0)
+        if not values:
+            return
+        widgets = {"host": self.srs_host, "port": self.srs_port, "api_path": self.srs_api_path,
+                   "stats_url": self.srs_stats_url, "stream_app": self.srs_app,
+                   "stream_name": self.srs_stream, "srt_receiver_id": self.srs_receiver_id,
+                   "rist_multipath": self.srs_multipath}
+        idx = self.srs_backend.findData(values["backend"])
+        if idx >= 0:
+            self.srs_backend.setCurrentIndex(idx)
+        for key, value in values.items():
+            w = widgets.get(key)
+            if isinstance(w, QSpinBox):
+                w.setValue(int(value))
+            elif isinstance(w, QCheckBox):
+                w.setChecked(bool(value))
+            elif w is not None:
+                w.setText(str(value))
 
     # --- Load / Apply ---
 
     def _load_from_config(self):
         c = self.view
 
-        self.srs_backend.setCurrentText(c.get("srs", "backend"))
+        idx = self.srs_backend.findData(c.get("srs", "backend"))
+        self.srs_backend.setCurrentIndex(max(idx, 0))
+        self._on_backend_changed(self.srs_backend.currentData())
+        self.srs_stats_url.setText(c.get("srs", "stats_url") or "")
+        self.srs_receiver_id.setText(c.get("srs", "srt_receiver_id") or "")
+        self.srs_multipath.setChecked(bool(c.get("srs", "rist_multipath")))
         self.srs_host.setText(c.get("srs", "host"))
         self.srs_port.setValue(c.get("srs", "port"))
         self.srs_ssl.setChecked(c.get("srs", "use_ssl"))
@@ -981,11 +1306,15 @@ class SettingsTab(QWidget):
         self.thresh_recovery.setValue(c.get("thresholds", "recovery_delay_s"))
         self.thresh_cooldown.setValue(c.get("thresholds", "cooldown_s"))
         self.fp_trust_offline.setChecked(c.get("thresholds", "trust_ingest_offline_for_disconnect"))
+        self.fp_wait_first.setChecked(bool(c.get("thresholds", "wait_for_first_publish")))
+        self._load_backup(c)
+        self.only_while_streaming.setChecked(bool(c.get("obs", "only_while_streaming")))
         self.fp_floor.setValue(c.get("thresholds", "adaptive_floor_kbps"))
         self.fp_cv.setValue(c.get("thresholds", "stability_cv_threshold"))
         self.link_enabled.setChecked(c.get("srs", "link_stats_enabled"))
         self.link_max_loss.setValue(c.get("thresholds", "max_packet_loss_pct"))
         self.link_max_rtt.setValue(c.get("thresholds", "max_rtt_ms"))
+        self.link_rtt_disc.setValue(int(c.get("thresholds", "max_rtt_disconnect_ms") or 0))
 
         # Protection modes
         self._load_protection(self.protection_low, "low_bitrate")
@@ -999,7 +1328,8 @@ class SettingsTab(QWidget):
         for s in c.get("scenes", "whitelist"):
             self.whitelist.addItem(s)
 
-        self.hotkey_edit.setText(c.get("override", "hotkey"))
+        self.hotkey_edit.setKeySequence(QKeySequence(c.get("override", "hotkey") or ""))
+        self.reminder_min.setValue(int(c.get("override", "reminder_min") or 0))
 
         # Audio
         self.notif_audio.setChecked(c.get("notifications", "audio_alerts"))
@@ -1041,7 +1371,16 @@ class SettingsTab(QWidget):
         self.overlay_enabled.setChecked(bool(c.get("overlay", "enabled")))
         self.overlay_port.setValue(int(c.get("overlay", "port")))
         self.overlay_lan.setChecked(bool(c.get("overlay", "allow_lan")))
+        self.api_token.setText(c.get("overlay", "api_token"))
+        self.api_enabled.blockSignals(True)
+        self.api_enabled.setChecked(bool(c.get("overlay", "api_enabled")))
+        self.api_enabled.blockSignals(False)
         self._update_overlay_url()
+
+        self.webhook_limit.setValue(int(c.get("notifications", "webhook_max_per_10min")))
+        for key in ("low_bitrate", "disconnect", "recovery"):
+            self.alert_msg[key].setText(c.get("alerts", f"webhook_{key}_msg"))
+            self.alert_sound[key].setText(c.get("alerts", f"audio_{key}"))
 
     def _load_protection(self, widget: ProtectionModeWidget, key: str):
         c = self.view
@@ -1062,13 +1401,129 @@ class SettingsTab(QWidget):
         # One save at the end instead of one file write per field
         with self.cfg.batch():
             self._apply_fields()
+        self._carried_edits = False
+        self._update_dirty()
         if emit:
             self.settings_changed.emit()
+
+    # --- Unapplied changes ---
+
+    def set_hotkey_status(self, text: str, ok: bool):
+        self.lbl_hotkey_status.setText(text)
+        self.lbl_hotkey_status.setStyleSheet("" if ok else "color: #e0a030;")
+        self.lbl_hotkey_status.setProperty("dim", ok)
+        self.lbl_hotkey_status.style().unpolish(self.lbl_hotkey_status)
+        self.lbl_hotkey_status.style().polish(self.lbl_hotkey_status)
+        self.lbl_hotkey_status.setVisible(bool(text))
+
+    def preview_sound(self, path: str):
+        if not os.path.isfile(path):
+            QMessageBox.warning(self, "Play Sound", f"File not found:\n{path}")
+            return
+        self.request_play.emit(path, self.audio_volume.value())
+
+    def _load_backup(self, c):
+        """Backup picker lists the other streams; a stream that is some other
+        stream's backup is told so."""
+        self.backup_stream.blockSignals(True)
+        self.backup_stream.clear()
+        self.backup_stream.addItem("(none)", "")
+        for st in self.cfg.streams():
+            if st["id"] != self.view.id:
+                self.backup_stream.addItem(st["name"], st["id"])
+        idx = self.backup_stream.findData(c.get("scenes", "backup_stream") or "")
+        self.backup_stream.setCurrentIndex(max(idx, 0))
+        self.backup_stream.blockSignals(False)
+        self.backup_scene.setCurrentText(c.get("scenes", "backup_scene") or "")
+        self.backup_on_low.setChecked(bool(c.get("scenes", "backup_on_low")))
+        users = [st["name"] for st in self.cfg.streams()
+                 if st["id"] != self.view.id and (st.get("scenes") or {}).get("backup_stream") == self.view.id]
+        self.lbl_backup_role.setText(
+            f"This stream is the backup for {', '.join(users)}: it only monitors." if users else "")
+        self.lbl_backup_role.setVisible(bool(users))
+
+    # --- Threshold helper ---
+
+    def update_live(self, stream_id: str, stats: dict):
+        """Live numbers for the stream being edited (called while visible)."""
+        if stream_id != self.view.id:
+            return
+        avg, cur = stats.get("session_avg_kbps", 0), stats.get("current_kbps", 0)
+        self.lbl_live.setText(
+            f"Live: now {cur:.0f} kbps, session average {avg:.0f}, "
+            f"low {stats.get('session_min_kbps', 0):.0f}, peak {stats.get('session_peak_kbps', 0):.0f}"
+        )
+        self._suggestion = suggest_thresholds(avg, stats.get("uptime_s", 0))
+        self.btn_suggest.setEnabled(self._suggestion is not None)
+        if self._suggestion:
+            low, disc = self._suggestion
+            self.btn_suggest.setToolTip(
+                f"Set Low to {low} kbps and Disconnect to {disc} kbps: a quarter and a\n"
+                f"twentieth of this session's average. Click Apply Settings to use them.")
+
+    def _suggest_thresholds(self):
+        if self._suggestion:
+            low, disc = self._suggestion
+            self.thresh_low.setValue(low)
+            self.thresh_disc.setValue(disc)
+
+    def _form_differs(self) -> bool:
+        with self.cfg.preview() as scratch:
+            self._apply_fields()
+            after = comparable(scratch)
+        return after != comparable(self.cfg.config)
+
+    def _on_announced(self):
+        self._carried_edits = False
+
+    def has_unapplied_changes(self) -> bool:
+        return self._carried_edits or self._form_differs()
+
+    def _update_dirty(self):
+        dirty = self.has_unapplied_changes()
+        if dirty != self.lbl_unapplied.isVisible():
+            self.lbl_unapplied.setVisible(dirty)
+            self.btn_apply.setText("Apply Settings *" if dirty else "Apply Settings")
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._dirty_timer.start()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self._dirty_timer.stop()
+
+    def discard_changes(self):
+        """Forget unapplied edits: reload the form from what is in effect."""
+        self._carried_edits = False
+        self._load_from_config()
+        self._update_dirty()
+
+    def sync_external(self):
+        """Settings also changed outside this tab (dashboard graph window and
+        CSV log buttons, View menu): show them so Apply can't undo them."""
+        for w, value in (
+            (self.graph_history, self.cfg.get("graph", "history_seconds")),
+            (self.log_enabled, self.cfg.get("logging", "enabled")),
+            (self.gui_theme, self.cfg.get("gui", "theme")),
+            (self.gui_always_top, self.cfg.get("gui", "always_on_top")),
+        ):
+            w.blockSignals(True)
+            if isinstance(w, QComboBox):
+                w.setCurrentText(value)
+            elif isinstance(w, QCheckBox):
+                w.setChecked(bool(value))
+            else:
+                w.setValue(value)
+            w.blockSignals(False)
 
     def _apply_fields(self):
         c = self.view
 
-        c.set("srs", "backend", self.srs_backend.currentText())
+        c.set("srs", "backend", self.srs_backend.currentData())
+        c.set("srs", "stats_url", self.srs_stats_url.text().strip())
+        c.set("srs", "srt_receiver_id", self.srs_receiver_id.text().strip())
+        c.set("srs", "rist_multipath", self.srs_multipath.isChecked())
         c.set("srs", "host", self.srs_host.text() or "localhost")
         c.set("srs", "port", self.srs_port.value())
         c.set("srs", "use_ssl", self.srs_ssl.isChecked())
@@ -1093,11 +1548,17 @@ class SettingsTab(QWidget):
         c.set("thresholds", "recovery_delay_s", self.thresh_recovery.value())
         c.set("thresholds", "cooldown_s", self.thresh_cooldown.value())
         c.set("thresholds", "trust_ingest_offline_for_disconnect", self.fp_trust_offline.isChecked())
+        c.set("thresholds", "wait_for_first_publish", self.fp_wait_first.isChecked())
+        c.set("scenes", "backup_stream", self.backup_stream.currentData() or "")
+        c.set("scenes", "backup_scene", self.backup_scene.currentText().strip())
+        c.set("scenes", "backup_on_low", self.backup_on_low.isChecked())
+        c.set("obs", "only_while_streaming", self.only_while_streaming.isChecked())
         c.set("thresholds", "adaptive_floor_kbps", self.fp_floor.value())
         c.set("thresholds", "stability_cv_threshold", self.fp_cv.value())
         c.set("srs", "link_stats_enabled", self.link_enabled.isChecked())
         c.set("thresholds", "max_packet_loss_pct", self.link_max_loss.value())
         c.set("thresholds", "max_rtt_ms", self.link_max_rtt.value())
+        c.set("thresholds", "max_rtt_disconnect_ms", self.link_rtt_disc.value())
 
         # Protection modes
         self._apply_protection(self.protection_low, "low_bitrate")
@@ -1110,7 +1571,9 @@ class SettingsTab(QWidget):
         wl = [self.whitelist.item(i).text() for i in range(self.whitelist.count())]
         c.set("scenes", "whitelist", wl)
 
-        c.set("override", "hotkey", self.hotkey_edit.text())
+        c.set("override", "hotkey",
+              self.hotkey_edit.keySequence().toString(QKeySequence.SequenceFormat.PortableText))
+        c.set("override", "reminder_min", self.reminder_min.value())
 
         # Audio
         c.set("notifications", "audio_alerts", self.notif_audio.isChecked())
@@ -1139,8 +1602,7 @@ class SettingsTab(QWidget):
 
         rules = []
         for r in range(self.overrides_table.rowCount()):
-            cells = [(self.overrides_table.item(r, col).text().strip()
-                      if self.overrides_table.item(r, col) else "") for col in range(3)]
+            cells = [self._override_cell_text(r, col) for col in range(3)]
             if cells[0]:
                 rules.append({"when_on": cells[0], "low": cells[1], "disconnect": cells[2]})
         c.set("scenes", "scene_overrides", rules)
@@ -1153,6 +1615,12 @@ class SettingsTab(QWidget):
         c.set("overlay", "enabled", self.overlay_enabled.isChecked())
         c.set("overlay", "port", self.overlay_port.value())
         c.set("overlay", "allow_lan", self.overlay_lan.isChecked())
+        c.set("overlay", "api_enabled", self.api_enabled.isChecked())
+        c.set("overlay", "api_token", self.api_token.text())
+        c.set("notifications", "webhook_max_per_10min", self.webhook_limit.value())
+        for key in ("low_bitrate", "disconnect", "recovery"):
+            c.set("alerts", f"webhook_{key}_msg", self.alert_msg[key].text().strip())
+            c.set("alerts", f"audio_{key}", self.alert_sound[key].text().strip())
 
     def _apply_protection(self, widget: ProtectionModeWidget, key: str):
         c = self.view
@@ -1171,6 +1639,7 @@ class SettingsTab(QWidget):
         )
         if reply == QMessageBox.StandardButton.Yes:
             self.cfg.reset()
+            self._carried_edits = False
             self.reload_streams()
             self.settings_changed.emit()
 
@@ -1191,6 +1660,7 @@ class SettingsTab(QWidget):
 
     def reload_streams(self):
         """After a preset load or reset: streams may have changed entirely."""
+        self._carried_edits = False
         self._refresh_stream_combo()
         self._load_from_config()
 
@@ -1199,10 +1669,15 @@ class SettingsTab(QWidget):
         if not sid or sid == self.view.id:
             return
         # Keep the edits made to the stream we're leaving (saved, not yet applied)
+        if self._form_differs():
+            self._carried_edits = True
         with self.cfg.batch():
             self._apply_fields()
         self.view = self.cfg.stream_view(sid)
         self._load_from_config()
+        self._suggestion = None
+        self.btn_suggest.setEnabled(False)
+        self.lbl_live.setText("Live: waiting for data from this stream")
 
     def _add_stream(self):
         name, ok = QInputDialog.getText(
@@ -1251,10 +1726,21 @@ class SettingsTab(QWidget):
     # --- Per-scene targets ---
 
     def _add_override_row(self, rule: dict):
+        """Each cell is an editable scene picker filled from OBS (typing is
+        still allowed, e.g. while OBS isn't connected)."""
         r = self.overrides_table.rowCount()
         self.overrides_table.insertRow(r)
         for col, key in enumerate(("when_on", "low", "disconnect")):
-            self.overrides_table.setItem(r, col, QTableWidgetItem(str(rule.get(key, ""))))
+            combo = QComboBox()
+            combo.setEditable(True)
+            combo.addItem("")
+            combo.addItems(self._scene_names)
+            combo.setCurrentText(str(rule.get(key, "")))
+            self.overrides_table.setCellWidget(r, col, combo)
+
+    def _override_cell_text(self, row: int, col: int) -> str:
+        w = self.overrides_table.cellWidget(row, col)
+        return w.currentText().strip() if isinstance(w, QComboBox) else ""
 
     def _remove_override_rows(self):
         rows = sorted({i.row() for i in self.overrides_table.selectedIndexes()}, reverse=True)
@@ -1262,7 +1748,26 @@ class SettingsTab(QWidget):
             self.overrides_table.removeRow(r)
 
     def _update_overlay_url(self):
-        self.overlay_url.setText(f"http://127.0.0.1:{self.overlay_port.value()}/")
+        base = f"http://127.0.0.1:{self.overlay_port.value()}"
+        self.overlay_url.setText(f"{base}/")
+        token = self.api_token.text()
+        stream = self.view.name.replace(" ", "%20")
+        self.api_examples.setPlainText(
+            f"Status:            {base}/api/status\n"
+            f"Auto-switch off:   {base}/api/autoswitch?state=off&token={token}\n"
+            f"Auto-switch on:    {base}/api/autoswitch?state=on&token={token}\n"
+            f"Toggle:            {base}/api/autoswitch?state=toggle&token={token}\n"
+            f"Test disconnect:   {base}/api/test?kind=disconnect&stream={stream}&token={token}\n"
+            f"Test low bitrate:  {base}/api/test?kind=low&stream={stream}&token={token}\n"
+            f"End test:          {base}/api/test?kind=end&stream={stream}&token={token}"
+        )
+
+    def _on_api_toggled(self, on: bool):
+        if on and not self.api_token.text():
+            self._new_api_token()
+
+    def _new_api_token(self):
+        self.api_token.setText(secrets.token_urlsafe(12))
 
     # --- Helpers ---
 
@@ -1276,6 +1781,16 @@ class SettingsTab(QWidget):
     def _remove_whitelist(self):
         for item in self.whitelist.selectedItems():
             self.whitelist.takeItem(self.whitelist.row(item))
+
+    def _open_log_dir(self):
+        # Same default as the engine; created so there's something to open
+        folder = self.log_dir.text().strip() or str(Path.home() / APP_INTERNAL_NAME / "logs")
+        try:
+            Path(folder).mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            QMessageBox.warning(self, "Open Folder", f"Can't open that folder:\n{e}")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
 
     def _browse_log_dir(self):
         d = QFileDialog.getExistingDirectory(self, "Select Log Directory")
@@ -1307,12 +1822,12 @@ class SettingsTab(QWidget):
             try:
                 if "discord.com/api/webhooks" in url:
                     payload = {
-                        "content": f"🧪 Test notification from {APP_NAME}",
+                        "content": f"Test notification from {APP_NAME}",
                         "username": APP_NAME,
                     }
                 else:
                     payload = {
-                        "text": f"🧪 Test notification from {APP_NAME}",
+                        "text": f"Test notification from {APP_NAME}",
                         "source": APP_NAME,
                     }
                 resp = http_req.post(url, json=payload, timeout=10)
@@ -1323,7 +1838,6 @@ class SettingsTab(QWidget):
             except Exception as e:
                 self._webhook_test_result.emit(False, str(e))
 
-        # Previously reported "sent!" immediately, even when the URL was wrong
         threading.Thread(target=_post, daemon=True).start()
 
     def _show_webhook_test_result(self, ok: bool, detail: str):
@@ -1336,14 +1850,26 @@ class SettingsTab(QWidget):
 
     def update_scene_combos(self, scenes: list):
         """Populate all scene combo boxes from OBS scene list."""
-        for combo in [self.wl_scene_combo]:
+        for combo in [self.wl_scene_combo, self.backup_scene]:
             current = combo.currentText()
             combo.clear()
             combo.addItems(scenes)
-            if current:
+            if current or combo is self.backup_scene:
+                # An empty backup scene must stay empty, not become the first scene
                 combo.setCurrentText(current)
         self.protection_low.update_scene_combos(scenes)
         self.protection_disc.update_scene_combos(scenes)
+        # Per-scene target pickers
+        self._scene_names = list(scenes)
+        for r in range(self.overrides_table.rowCount()):
+            for col in range(3):
+                combo = self.overrides_table.cellWidget(r, col)
+                if isinstance(combo, QComboBox):
+                    current = combo.currentText()
+                    combo.clear()
+                    combo.addItem("")
+                    combo.addItems(scenes)
+                    combo.setCurrentText(current)
 
     def update_transition_combos(self, transitions: list):
         current = self.scene_transition.currentText()

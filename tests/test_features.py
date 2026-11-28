@@ -1,5 +1,5 @@
 """
-Tests for the v2.0 helpers: update check, Start with Windows, overlay server.
+Tests for the update check, Start with Windows and the web server.
 Run: python -m unittest discover -s tests
 """
 import json
@@ -13,9 +13,10 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import QCoreApplication
+from PyQt6.QtWidgets import QApplication
 
-_app = QCoreApplication.instance() or QCoreApplication([])
+# QApplication, not QCoreApplication: some test modules build widgets
+_app = QApplication.instance() or QApplication([])
 
 
 class TestUpdater(unittest.TestCase):
@@ -116,7 +117,7 @@ class TestOverlayServer(unittest.TestCase):
         err = srv.start(18799)
         self.assertEqual(err, "")
         try:
-            srv.set_order(["a", "b"])
+            srv.set_streams([("a", "Main"), ("b", "Cam 2")])
             srv.update("b", {"name": "Cam 2", "state": "LOW_BITRATE", "average_kbps": 500})
             srv.update("a", {"name": "Main", "state": "NORMAL", "average_kbps": 3000})
             with urllib.request.urlopen("http://127.0.0.1:18799/stats.json", timeout=3) as r:
@@ -124,7 +125,7 @@ class TestOverlayServer(unittest.TestCase):
             self.assertEqual([s["name"] for s in data["streams"]], ["Main", "Cam 2"])
             with urllib.request.urlopen("http://127.0.0.1:18799/?stream=Main", timeout=3) as r:
                 self.assertIn("stats.json", r.read().decode("utf-8"))
-            srv.set_order(["a"])  # removed stream disappears
+            srv.set_streams([("a", "Main")])  # removed stream disappears
             self.assertEqual(len(srv.payload()["streams"]), 1)
             self.assertEqual(srv.start(18799), "")  # restart on the same port works
         finally:

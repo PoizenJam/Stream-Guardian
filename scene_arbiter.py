@@ -1,5 +1,5 @@
 """
-Scene arbitration shared by every monitored stream (Stream Guardian 2.0).
+Scene arbitration shared by every monitored stream.
 
 With one stream, an engine could remember "the scene to go back to" itself.
 With several, two engines doing that independently can leave OBS stuck: if
@@ -34,6 +34,9 @@ class SceneArbiter(QObject):
         self.original_scene = ""  # where to go back to when everything clears
         self.active_scene = ""    # the scene the arbiter itself put on program
         self.pending = False      # a switch failed; reconcile() retries
+        # stream id -> True while that stream is live and normal. Engines
+        # write their own entry each sample and read a backup feed's entry.
+        self.feed_health = {}
 
     @property
     def active(self) -> bool:
@@ -100,6 +103,10 @@ class SceneArbiter(QObject):
                 self.original_scene = current
             self.active_scene = target
             self.pending = False
+            if trigger != "request":
+                # A stream's own request is logged by its engine; this switch
+                # follows another stream recovering, or a retry
+                self.log_entry.emit(f"Switched OBS to scene '{target}' ({label or 'protection'})")
             self.scene_switched.emit(target, label or "Protection")
             return True
 
@@ -108,7 +115,7 @@ class SceneArbiter(QObject):
             if not self.obs.switch_scene(self.original_scene):
                 self.pending = True
                 return False
-            self.log_entry.emit(f"Scene restored -> '{self.original_scene}'")
+            self.log_entry.emit(f"Switched OBS back to scene '{self.original_scene}'")
             self.scene_switched.emit(self.original_scene, "Recovered")
         self.active_scene = ""
         self.original_scene = ""

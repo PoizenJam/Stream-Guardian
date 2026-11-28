@@ -65,7 +65,39 @@ COLORS_LIGHT = {
 }
 
 
-def build_stylesheet(c: dict) -> str:
+def make_check_image(folder: str) -> str:
+    """Write the checkbox tick (with a @2x copy for high-DPI screens) and
+    return its path for the stylesheet. Qt stylesheets can't draw a tick on
+    their own once the indicator is restyled. Empty string if it can't be written."""
+    import os
+    from PyQt6.QtCore import Qt, QPointF
+    from PyQt6.QtGui import QImage, QPainter, QPen, QColor
+
+    path = os.path.join(folder, "check.png")
+    try:
+        for scale, name in ((1, "check.png"), (2, "check@2x.png")):
+            size = 12 * scale
+            img = QImage(size, size, QImage.Format.Format_ARGB32)
+            img.fill(Qt.GlobalColor.transparent)
+            p = QPainter(img)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            pen = QPen(QColor("white"), 2 * scale)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.drawPolyline([QPointF(2 * scale, 6.5 * scale), QPointF(5 * scale, 9.5 * scale),
+                            QPointF(10 * scale, 3 * scale)])
+            p.end()
+            if not img.save(os.path.join(folder, name)):
+                return ""
+    except Exception:
+        return ""
+    # Qt stylesheet urls want forward slashes
+    return path.replace("\\", "/")
+
+
+def build_stylesheet(c: dict, check_image: str = "") -> str:
+    check = f"image: url({check_image});" if check_image else ""
     return f"""
     /* === Global === */
     QWidget {{
@@ -220,6 +252,11 @@ def build_stylesheet(c: dict) -> str:
         color: #ffffff;
         border: none;
     }}
+    QPushButton[accent="true"]:disabled, QPushButton[danger="true"]:disabled {{
+        color: {c['text_dim']};
+        background-color: {c['bg_window']};
+        border: 1px solid {c['border']};
+    }}
 
     /* === Checkbox & Radio === */
     QCheckBox {{
@@ -236,6 +273,7 @@ def build_stylesheet(c: dict) -> str:
     QCheckBox::indicator:checked {{
         background-color: {c['accent']};
         border-color: {c['accent']};
+        {check}
     }}
 
     /* === Labels === */
@@ -379,5 +417,3 @@ def build_stylesheet(c: dict) -> str:
     """
 
 
-DARK_STYLESHEET = build_stylesheet(COLORS_DARK)
-LIGHT_STYLESHEET = build_stylesheet(COLORS_LIGHT)

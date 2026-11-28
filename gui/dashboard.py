@@ -9,30 +9,72 @@ from PyQt6.QtWidgets import (
     QGroupBox, QPushButton, QFrame, QSizePolicy, QSpinBox, QComboBox,
     QScrollArea,
 )
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QFont
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QFont, QColor, QPainter
 
 from gui.themes import COLORS_DARK, COLORS_LIGHT
+from ui_logic import friendly_error
+
+
+def state_bands(graph: list) -> list:
+    """Runs of non-normal samples as [(start, end, state, test)].
+
+    graph: [(t, kbps, state, test)]. A run ends at the first sample after it,
+    so a band covers the time the state was actually held."""
+    bands = []
+    run = None   # [start, state, test]
+    for t, _kbps, state, test in graph:
+        key = None if state == "NORMAL" else (state, bool(test))
+        if run and (key is None or (run[1], run[2]) != key):
+            bands.append((run[0], t, run[1], run[2]))
+            run = None
+        if key and run is None:
+            run = [t, state, bool(test)]
+    if run and graph:
+        bands.append((run[0], graph[-1][0], run[1], run[2]))
+    return bands
+
+
+class ElidedLabel(QLabel):
+    """A label that shortens its text with "..." to whatever width it gets,
+    instead of cutting it off mid-letter."""
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        hint.setWidth(self.fontMetrics().horizontalAdvance("Abc..."))
+        return hint
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        text = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, self.width())
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        painter.drawText(self.rect(), int(self.alignment() | Qt.AlignmentFlag.AlignVCenter), text)
 
 
 class StatusIndicator(QWidget):
-    """Small colored dot + label for connection status."""
+    """Small colored dot + label for connection status. Click opens the
+    matching settings."""
+    clicked = pyqtSignal()
+
     def __init__(self, label: str, parent=None):
         super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
 
-        self._dot = QLabel("●")
-        self._dot.setFixedWidth(16)
-        self._dot.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._dot = QFrame()
+        self._dot.setFixedSize(10, 10)
         self._label = QLabel(label)
-        self._status = QLabel("Disconnected")
+        self._status = ElidedLabel("Disconnected")
         self._status.setProperty("dim", True)
 
         layout.addWidget(self._dot)
         layout.addWidget(self._label)
-        layout.addWidget(self._status)
+        layout.addWidget(self._status, stretch=1)
         layout.addStretch()
 
         self.set_status(False, "Disconnected")
@@ -40,15 +82,22 @@ class StatusIndicator(QWidget):
     def set_label(self, label: str):
         self._label.setText(label)
 
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
     def set_status(self, connected: bool, message: str = ""):
-        if connected:
-            self._dot.setStyleSheet("color: #3ec45c; font-size: 14px; background: transparent;")
-            self._status.setText(message or "Connected")
-            self._status.setProperty("status_good", True)
-        else:
-            self._dot.setStyleSheet("color: #e04040; font-size: 14px; background: transparent;")
-            self._status.setText(message or "Disconnected")
-            self._status.setProperty("status_bad", True)
+        raw = message or ("Connected" if connected else "Disconnected")
+        text = raw if connected else friendly_error(raw)
+        self._status.setText(text)
+        self._status.setMaximumWidth(self._status.fontMetrics().horizontalAdvance(text) + 4)
+        tip = raw if raw != text else text
+        self.setToolTip(f"{tip}\nClick to open the matching settings.")
+        self._dot.setStyleSheet(
+            f"background-color: {'#3ec45c' if connected else '#e04040'}; border: none; border-radius: 5px;")
+        self._status.setProperty("status_good", connected)
+        self._status.setProperty("status_bad", not connected)
         self._status.style().unpolish(self._status)
         self._status.style().polish(self._status)
 
@@ -78,7 +127,7 @@ class StatCard(QFrame):
         self._title.setProperty("dim", True)
         self._title.setAlignment(Qt.AlignmentFlag.AlignLeft)
 
-        self._value = QLabel("—")
+        self._value = QLabel("-")
         font = QFont()
         font.setPointSize(16)
         font.setWeight(QFont.Weight.Bold)
@@ -106,11 +155,18 @@ class StatCard(QFrame):
 
 
 class DashboardTab(QWidget):
-    INGEST_LABELS = {"oryx": "SRS", "mediamtx": "MediaMTX", "generic": "Ingest"}
-    STATE_TEXT = {"NORMAL": "Normal", "LOW_BITRATE": "Low", "DISCONNECTED": "Down"}
+    INGEST_LABELS = {"oryx": "Oryx", "mediamtx": "MediaMTX", "generic": "Ingest", "sls": "SLS",
+                     "belabox": "BELABOX", "nginx": "nginx", "nms": "NMS", "nimble": "Nimble",
+                     "rist": "RIST"}
+    STATE_TEXT = {"NORMAL": "Normal", "LOW_BITRATE": "Low bitrate", "DISCONNECTED": "Disconnected",
+                  "WAITING": "Waiting", "OBS_IDLE": "Paused", "BACKUP_LOW_BITRATE": "Backup low",
+                  "BACKUP_DISCONNECTED": "Backup offline"}
 
     # A stream picked in the stream selector (stream id)
     stream_selected = pyqtSignal(str)
+    # Getting-started card: a settings page to open, or the card dismissed
+    open_settings = pyqtSignal(str)
+    getting_started_hidden = pyqtSignal()
 
     def __init__(self, config_manager, parent=None):
         """config_manager: the StreamConfig of the stream on display. It also
@@ -152,24 +208,71 @@ class DashboardTab(QWidget):
         layout.addWidget(self.stream_row)
         self.stream_row.setVisible(False)
 
+        # --- Setup check warning (hidden when everything checks out) ---
+        self.setup_banner = QLabel()
+        self.setup_banner.setWordWrap(True)
+        self.setup_banner.setStyleSheet(
+            "background-color: #e0a030; color: black; border-radius: 4px; padding: 6px 10px;"
+        )
+        self.setup_banner.setVisible(False)
+        layout.addWidget(self.setup_banner)
+
+        # --- Shown while auto-switch is off, so a paused state can't go unnoticed ---
+        self.paused_banner = QLabel(
+            "Protection paused: auto-switch is off, so OBS will not change scenes "
+            "if a stream drops. Turn it back on with the Auto-switch button, the "
+            "tray menu or your hotkey."
+        )
+        self.paused_banner.setWordWrap(True)
+        self.paused_banner.setStyleSheet(
+            "background-color: #e04040; color: white; border-radius: 4px; padding: 6px 10px;"
+        )
+        self.paused_banner.setVisible(False)
+        layout.addWidget(self.paused_banner)
+
+        # --- Getting started (hidden once every step is done or dismissed) ---
+        self.getting_started = QFrame()
+        self.getting_started.setFrameShape(QFrame.Shape.StyledPanel)
+        gs = QGridLayout(self.getting_started)
+        gs.setContentsMargins(10, 6, 10, 6)
+        gs.setHorizontalSpacing(24)
+        gs.addWidget(QLabel("<b>Getting started</b>"), 0, 0, 1, 2)
+        btn_gs_hide = QPushButton("Hide")
+        btn_gs_hide.setToolTip("Hide this checklist for good")
+        btn_gs_hide.clicked.connect(self._hide_getting_started)
+        gs.addWidget(btn_gs_hide, 0, 2, 2, 1, Qt.AlignmentFlag.AlignTop)
+        self._gs_labels = []
+        for i in range(4):
+            lbl = QLabel()
+            lbl.setTextFormat(Qt.TextFormat.RichText)
+            lbl.linkActivated.connect(self.open_settings.emit)
+            gs.addWidget(lbl, 1 + i // 2, i % 2)
+            self._gs_labels.append(lbl)
+        gs.setColumnStretch(1, 1)
+        self.getting_started.setVisible(False)
+        layout.addWidget(self.getting_started)
+
         # --- Connection status bar ---
         status_row = QHBoxLayout()
         self.srs_status = StatusIndicator(self._ingest_label())
         self.obs_status = StatusIndicator("OBS")
         self.stream_status = StatusIndicator("Stream")
-        status_row.addWidget(self.srs_status)
-        status_row.addSpacing(24)
-        status_row.addWidget(self.obs_status)
-        status_row.addSpacing(24)
-        status_row.addWidget(self.stream_status)
+        for i, ind in enumerate((self.srs_status, self.obs_status, self.stream_status)):
+            if i:
+                status_row.addSpacing(20)
+            status_row.addWidget(ind, stretch=1)
         status_row.addStretch()
 
-        # Override button
-        self.btn_override = QPushButton("⏸ Auto-Switch ON")
-        self.btn_override.setCheckable(True)
-        self.btn_override.setToolTip("Toggle automatic scene switching")
-        self.btn_override.setFixedWidth(160)
-        status_row.addWidget(self.btn_override)
+        # Checked = auto-switch on (the normal, protected state)
+        self.btn_autoswitch = QPushButton("Auto-switch: On")
+        self.btn_autoswitch.setCheckable(True)
+        self.btn_autoswitch.setChecked(True)
+        self.btn_autoswitch.setToolTip(
+            "When on, Stream Guardian changes scenes or sources in OBS\n"
+            "if a stream drops or struggles. Click to pause it."
+        )
+        self.btn_autoswitch.setFixedWidth(150)
+        status_row.addWidget(self.btn_autoswitch)
 
         layout.addLayout(status_row)
 
@@ -189,13 +292,13 @@ class DashboardTab(QWidget):
         graph_ctrl_row.addSpacing(20)
 
         # Quick-toggle for CSV bitrate logging
-        self.btn_log_toggle = QPushButton("● Log: OFF")
+        self.btn_log_toggle = QPushButton("CSV log: Off")
         self.btn_log_toggle.setCheckable(True)
         self.btn_log_toggle.setFixedWidth(120)
         self.btn_log_toggle.setToolTip(
-            "Toggle CSV bitrate logging for diagnosing\n"
+            "Record bitrate data to a CSV file for diagnosing\n"
             "connection issues and dropouts.\n"
-            "Logs: timestamp, bitrate, average, state"
+            "Settings > App > Bitrate Logging has the details."
         )
         self.btn_log_toggle.setChecked(self.cfg.get("logging", "enabled"))
         self._update_log_btn(self.cfg.get("logging", "enabled"))
@@ -242,12 +345,15 @@ class DashboardTab(QWidget):
         self.card_average = StatCard("Average Bitrate")
         self.card_scene = StatCard("Current Scene", unit="")
         self.card_state = StatCard("Stream State", unit="")
-        self.card_link = StatCard("SRT Link (loss / RTT)", unit="")
+        self.card_link = StatCard("Link (loss / RTT)", unit="")
         self.card_link.setToolTip(
-            "Packet loss over the averaging window and smoothed round-trip time\n"
-            "of the SRT publisher. Available with the MediaMTX backend when\n"
-            "the stream arrives over SRT; shows n/a otherwise."
+            "Packet loss over the averaging window and round-trip time of the\n"
+            "SRT or RIST publisher, when the ingest server reports them\n"
+            "(MediaMTX over SRT, Nimble, RIST; SRT Live Server and BELABOX\n"
+            "report round-trip time only). Hidden for other streams."
         )
+        self.card_link.setVisible(False)
+        self._link_seen = False   # stays visible once seen, so a drop shows n/a instead of vanishing
         link_font = self.card_link._value.font()
         link_font.setPointSize(13)
         self.card_link._value.setFont(link_font)
@@ -266,22 +372,25 @@ class DashboardTab(QWidget):
         session_layout.setVerticalSpacing(3)
         session_layout.setColumnStretch(1, 1)
 
-        self.lbl_peak = QLabel("—")
-        self.lbl_min = QLabel("—")
-        self.lbl_session_avg = QLabel("—")
+        self.lbl_peak = QLabel("-")
+        self.lbl_min = QLabel("-")
+        self.lbl_session_avg = QLabel("-")
         self.lbl_drops = QLabel("0")
         self.lbl_uptime = QLabel("00:00:00")
 
         labels = [
-            ("Peak:", self.lbl_peak),
-            ("Min:", self.lbl_min),
-            ("Session Avg:", self.lbl_session_avg),
-            ("Drops:", self.lbl_drops),
-            ("Uptime:", self.lbl_uptime),
+            ("Peak:", self.lbl_peak, ""),
+            ("Lowest (live):", self.lbl_min,
+             "Lowest bitrate while the stream was sending data; offline time isn't counted"),
+            ("Session Avg:", self.lbl_session_avg, "Average since the session started, offline time included"),
+            ("Drops:", self.lbl_drops, ""),
+            ("Uptime:", self.lbl_uptime, "Time since the session started (or the stream first went live)"),
         ]
-        for i, (name, widget) in enumerate(labels):
+        for i, (name, widget, tip) in enumerate(labels):
             lbl = QLabel(name)
             lbl.setProperty("dim", True)
+            lbl.setToolTip(tip)
+            widget.setToolTip(tip)
             widget.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             session_layout.addWidget(lbl, i, 0)
             session_layout.addWidget(widget, i, 1)
@@ -323,8 +432,8 @@ class DashboardTab(QWidget):
         plot_widget.getAxis("bottom").enableAutoSIPrefix(False)
 
         # Legend must exist before the curves are added, or it stays empty
-        legend = plot_widget.addLegend(offset=(10, 10))
-        legend.setBrush(pg.mkBrush(c["bg_panel"] + "cc"))
+        self._legend = plot_widget.addLegend(offset=(10, 10))
+        self._legend.setBrush(pg.mkBrush(c["bg_panel"] + "cc"))
         plot_widget.setMouseEnabled(x=False, y=True)
         # Lock Y minimum at 0, auto-range upper only
         plot_widget.enableAutoRange(axis="y", enable=False)
@@ -362,6 +471,9 @@ class DashboardTab(QWidget):
         plot_widget.addItem(self.line_disc)
 
         self._plot_widget = plot_widget
+        self._band_items = []   # reused shaded regions for low/disconnected periods
+        # Show the graph window's time span before the first sample arrives
+        plot_widget.setXRange(-self.cfg.get("graph", "history_seconds"), 0, padding=0)
         self.refresh_graph_options()
         return plot_widget
 
@@ -378,10 +490,11 @@ class DashboardTab(QWidget):
             return
 
         now = time.time()
-        times = [t - now for t, _ in graph_data]
-        values = [v for _, v in graph_data]
+        times = [p[0] - now for p in graph_data]
+        values = [p[1] for p in graph_data]
 
         self.curve_bitrate.setData(times, values)
+        self._draw_bands(state_bands(graph_data), now)
 
         # Rolling average curve: compute windowed average at each point
         if len(values) >= 2:
@@ -421,6 +534,27 @@ class DashboardTab(QWidget):
             y_max = max(y_max, 100)  # minimum visible range
             self._plot_widget.setYRange(0, y_max)
 
+    def _draw_bands(self, bands: list, now: float):
+        c = self._colors
+        while len(self._band_items) < len(bands):
+            item = pg.LinearRegionItem(movable=False)
+            item.setZValue(-10)
+            for line in item.lines:
+                line.setPen(pg.mkPen(None))
+            self._plot_widget.addItem(item)
+            self._band_items.append(item)
+        for i, item in enumerate(self._band_items):
+            if i >= len(bands):
+                item.setVisible(False)
+                continue
+            start, end, state, test = bands[i]
+            color = QColor(c["danger"] if state == "DISCONNECTED" else c["warning"])
+            # Rehearsals are shaded lighter so they read as practice, not outages
+            color.setAlpha(25 if test else 60)
+            item.setBrush(pg.mkBrush(color))
+            item.setRegion((start - now, end - now))
+            item.setVisible(True)
+
     def update_stats(self, stats: dict):
         """Update all stat cards from engine stats dict."""
         current = stats.get("current_kbps", 0)
@@ -431,7 +565,9 @@ class DashboardTab(QWidget):
         disc_thresh = self.cfg.get("thresholds", "disconnect_kbps")
 
         # Color current bitrate by threshold
-        if current < disc_thresh:
+        if stats.get("waiting"):
+            color = self._colors["text_dim"]
+        elif current < disc_thresh:
             color = self._colors["danger"]
         elif current < low_thresh:
             color = self._colors["warning"]
@@ -447,20 +583,29 @@ class DashboardTab(QWidget):
             "LOW_BITRATE": self._colors["warning"],
             "DISCONNECTED": self._colors["danger"],
         }
-        state_text = state.replace("_", " ").title()
-        if stats.get("test"):
-            state_text += " (TEST)"
-        self.card_state.set_value(state_text, state_colors.get(state))
+        if stats.get("waiting"):
+            self.card_state.set_value("Waiting for stream", self._colors["text_dim"])
+        elif stats.get("idle") == "obs_not_streaming":
+            self.card_state.set_value("Paused: OBS not streaming", self._colors["text_dim"])
+        else:
+            state_text = {"LOW_BITRATE": "Low bitrate"}.get(state, state.title())
+            if stats.get("test"):
+                state_text += " (test)"
+            self.card_state.set_value(state_text, state_colors.get(state))
 
         # SRT link card
         link = stats.get("link") or {}
+        if link.get("available") and not self._link_seen:
+            self._link_seen = True
+            self.card_link.setVisible(True)
         if link.get("available"):
             max_loss = self.cfg.get("thresholds", "max_packet_loss_pct")
             max_rtt = self.cfg.get("thresholds", "max_rtt_ms")
-            bad = (max_loss > 0 and link["loss_pct"] > max_loss) or \
+            loss = link.get("loss_pct")
+            bad = (max_loss > 0 and loss is not None and loss > max_loss) or \
                   (max_rtt > 0 and link["rtt_ms"] > max_rtt)
             self.card_link.set_value(
-                f"{link['loss_pct']:.1f}% / {link['rtt_ms']:.0f} ms",
+                (f"{loss:.1f}% / " if loss is not None else "RTT ") + f"{link['rtt_ms']:.0f} ms",
                 self._colors["warning"] if bad else None,
             )
         else:
@@ -493,7 +638,7 @@ class DashboardTab(QWidget):
             chip.deleteLater()
         self._chips = {}
         for sid, name in streams:
-            chip = QLabel(f"{name}: …")
+            chip = QLabel(f"{name}: ...")
             chip.setStyleSheet("padding: 2px 8px; border-radius: 8px; border: 1px solid palette(mid);")
             self._chip_layout.addWidget(chip)
             self._chips[sid] = chip
@@ -526,11 +671,27 @@ class DashboardTab(QWidget):
         self.line_disc.setValue(self.cfg.get("thresholds", "disconnect_kbps"))
         self.curve_bitrate.setData([], [])
         self.curve_average.setData([], [])
+        self._draw_bands([], 0)
+        self._link_seen = False
+        self.card_link.setVisible(False)
         idx = self.stream_combo.findData(getattr(view, "id", None))
         if idx >= 0 and idx != self.stream_combo.currentIndex():
             self.stream_combo.blockSignals(True)
             self.stream_combo.setCurrentIndex(idx)
             self.stream_combo.blockSignals(False)
+
+    def set_setup_issues(self, issues: list):
+        if not issues:
+            self.setup_banner.setVisible(False)
+            return
+        first = issues[0]
+        more = f" (+{len(issues) - 1} more)" if len(issues) > 1 else ""
+        self.setup_banner.setText(
+            f"Setup check: {first}{more}. Protection may not work. "
+            "Fix it in Settings, or see Help > Check Setup Against OBS."
+        )
+        self.setup_banner.setToolTip("\n".join(issues))
+        self.setup_banner.setVisible(True)
 
     def set_test_mode(self, state_name: str):
         """Enable End Test only while a simulation runs."""
@@ -541,13 +702,46 @@ class DashboardTab(QWidget):
             "border-radius: 4px; padding: 7px 12px;" if active else ""
         )
 
+    def set_getting_started(self, steps: list):
+        """steps: [(text, settings page, done)] from ui_logic.setup_steps."""
+        if self.cfg.get("gui", "getting_started_hidden") or all(done for *_, done in steps):
+            self.getting_started.setVisible(False)
+            return
+        link = self._colors["accent"]
+        for i, (lbl, (text, page, done)) in enumerate(zip(self._gs_labels, steps), 1):
+            if done:
+                lbl.setText(f'<span style="color: {self._colors["success"]};">{i}. {text}: done</span>')
+            elif page:
+                lbl.setText(f'{i}. <a href="{page}" style="color: {link};">{text}</a>')
+            else:
+                lbl.setText(f"{i}. {text}")
+            lbl.setToolTip("" if done or not page else f"Opens Settings > {page}")
+        self.getting_started.setVisible(True)
+
+    def _hide_getting_started(self):
+        self.getting_started.setVisible(False)
+        self.getting_started_hidden.emit()
+
+    def set_autoswitch(self, on: bool):
+        """Reflect the auto-switch state without re-emitting the toggle."""
+        self.btn_autoswitch.blockSignals(True)
+        self.btn_autoswitch.setChecked(on)
+        self.btn_autoswitch.blockSignals(False)
+        self.btn_autoswitch.setText("Auto-switch: On" if on else "Auto-switch: Off")
+        self.btn_autoswitch.setStyleSheet("" if on else
+            "background-color: #e04040; color: white; border: none; "
+            "border-radius: 4px; padding: 7px 18px;")
+        self.paused_banner.setVisible(not on)
+
     def update_scene(self, scene_name: str):
-        self.card_scene.set_value(scene_name or "—")
+        self.card_scene.set_value(scene_name or "-")
 
     def refresh_theme(self):
         self._colors = COLORS_DARK if self.cfg.get("gui", "theme") == "dark" else COLORS_LIGHT
         c = self._colors
         self._plot_widget.setBackground(c["graph_bg"])
+        self._legend.setBrush(pg.mkBrush(c["bg_panel"] + "cc"))
+        self._legend.setLabelTextColor(c["text"])
         self.curve_bitrate.setPen(pg.mkPen(color=c["graph_bitrate"], width=2))
         self.curve_average.setPen(pg.mkPen(color=c["graph_average"], width=2, style=Qt.PenStyle.DashLine))
         self.line_low.setPen(pg.mkPen(color=c["graph_low"], width=1, style=Qt.PenStyle.DotLine))
@@ -566,11 +760,11 @@ class DashboardTab(QWidget):
 
     def _update_log_btn(self, enabled: bool):
         if enabled:
-            self.btn_log_toggle.setText("● Log: ON")
+            self.btn_log_toggle.setText("CSV log: On")
             self.btn_log_toggle.setStyleSheet(
                 "background-color: #3ec45c; color: white; border: none; "
                 "border-radius: 4px; padding: 7px 12px;"
             )
         else:
-            self.btn_log_toggle.setText("● Log: OFF")
+            self.btn_log_toggle.setText("CSV log: Off")
             self.btn_log_toggle.setStyleSheet("")

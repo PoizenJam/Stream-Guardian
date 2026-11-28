@@ -35,8 +35,12 @@ RestartApplications=no
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
 
 [Files]
-Source: "dist\StreamGuardian.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
+; The PyInstaller folder build (StreamGuardian.exe + _internal\ + README.md)
+Source: "dist\StreamGuardian\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[InstallDelete]
+; Clear the previous version's library folder first so no stale files linger after an upgrade
+Type: filesandordirs; Name: "{app}\_internal"
 
 [Icons]
 Name: "{group}\Stream Guardian"; Filename: "{app}\StreamGuardian.exe"

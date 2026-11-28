@@ -1,11 +1,13 @@
 """
 Presets tab: save, load, import, export configuration presets.
 """
+from datetime import datetime
+from pathlib import Path
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QGroupBox,
-    QPushButton, QListWidget, QLineEdit, QFileDialog, QMessageBox,
+    QWidget, QVBoxLayout, QHBoxLayout, QGroupBox, QLabel,
+    QPushButton, QListWidget, QListWidgetItem, QLineEdit, QFileDialog, QMessageBox,
 )
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal
 
 
 class PresetsTab(QWidget):
@@ -41,7 +43,15 @@ class PresetsTab(QWidget):
 
         self.preset_list = QListWidget()
         self.preset_list.setMinimumHeight(200)
+        self.preset_list.itemDoubleClicked.connect(lambda _item: self._load_preset())
         list_layout.addWidget(self.preset_list)
+        self.empty_hint = QLabel(
+            "No presets yet. A preset is a snapshot of all your settings, streams included: "
+            "save one per show or venue and switch between them here."
+        )
+        self.empty_hint.setWordWrap(True)
+        self.empty_hint.setProperty("dim", True)
+        list_layout.addWidget(self.empty_hint)
 
         btn_row = QHBoxLayout()
         btn_load = QPushButton("Load Selected")
@@ -50,6 +60,8 @@ class PresetsTab(QWidget):
         btn_delete = QPushButton("Delete")
         btn_delete.setProperty("danger", True)
         btn_delete.clicked.connect(self._delete_preset)
+
+        self._selection_buttons = [btn_delete, btn_load]
 
         btn_row.addStretch()
         btn_row.addWidget(btn_delete)
@@ -63,9 +75,13 @@ class PresetsTab(QWidget):
         io_group = QGroupBox("Import / Export")
         io_layout = QHBoxLayout()
         btn_import = QPushButton("Import Preset...")
+        btn_import.setToolTip("Add a preset file someone shared, or one you exported")
         btn_import.clicked.connect(self._import_preset)
         btn_export = QPushButton("Export Selected...")
+        btn_export.setToolTip("Save a shareable copy: passwords, tokens and webhook URLs are left out")
         btn_export.clicked.connect(self._export_preset)
+        self._selection_buttons.append(btn_export)
+        self.preset_list.currentItemChanged.connect(lambda *_: self._update_buttons())
         io_layout.addWidget(btn_import)
         io_layout.addWidget(btn_export)
         io_layout.addStretch()
@@ -76,8 +92,31 @@ class PresetsTab(QWidget):
 
     def _refresh_list(self):
         self.preset_list.clear()
-        for name in self.cfg.list_presets():
-            self.preset_list.addItem(name)
+        names = self.cfg.list_presets()
+        for name in names:
+            info = self.cfg.preset_info(name)
+            if info:
+                when = datetime.fromtimestamp(info["modified"]).strftime("%Y-%m-%d %H:%M")
+                n = len(info["streams"])
+                label = (f"{name}    ({n} stream{'s' if n != 1 else ''}: "
+                         f"{', '.join(info['streams'])}; saved {when})")
+            else:
+                label = f"{name}    (can't be read)"
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, name)
+            self.preset_list.addItem(item)
+        self.empty_hint.setVisible(not names)
+        self.preset_list.setVisible(bool(names))
+        self._update_buttons()
+
+    def _update_buttons(self):
+        selected = self.preset_list.currentItem() is not None
+        for b in self._selection_buttons:
+            b.setEnabled(selected)
+
+    def _selected_name(self) -> str:
+        item = self.preset_list.currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item else ""
 
     def _save_preset(self):
         name = self.preset_name_input.text().strip()
@@ -102,30 +141,37 @@ class PresetsTab(QWidget):
             return
         self._refresh_list()
         self.preset_name_input.clear()
-        QMessageBox.information(self, "Preset Saved", f"Preset '{name}' saved successfully.")
+        QMessageBox.information(
+            self, "Preset Saved",
+            f"Preset '{name}' saved. It holds the settings in effect now; "
+            "unapplied changes on the Settings tab aren't included.")
 
     def _load_preset(self):
-        item = self.preset_list.currentItem()
-        if not item:
+        name = self._selected_name()
+        if not name:
+            QMessageBox.information(self, "Load Preset", "Select a preset to load.")
             return
-        name = item.text()
+        info = self.cfg.preset_info(name)
+        now = ", ".join(st.get("name", "Stream") for st in self.cfg.streams())
+        then = ", ".join(info.get("streams", [])) or "unknown"
         reply = QMessageBox.question(
             self, "Load Preset",
-            f"Load preset '{name}'? This will overwrite current settings.",
+            f"Load preset '{name}'?\n\n"
+            f"It replaces all your settings, including the list of streams.\n"
+            f"Streams now: {now}\nStreams in the preset: {then}\n\n"
+            "Passwords, tokens and webhook URLs the preset leaves blank keep your current values.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply == QMessageBox.StandardButton.Yes:
             if self.cfg.load_preset(name):
                 self.preset_loaded.emit()
-                QMessageBox.information(self, "Preset Loaded", f"Preset '{name}' loaded.")
             else:
-                QMessageBox.warning(self, "Error", f"Failed to load preset '{name}'.")
+                QMessageBox.warning(self, "Load Preset", f"Preset '{name}' couldn't be read.")
 
     def _delete_preset(self):
-        item = self.preset_list.currentItem()
-        if not item:
+        name = self._selected_name()
+        if not name:
             return
-        name = item.text()
         reply = QMessageBox.question(
             self, "Delete Preset",
             f"Delete preset '{name}'? This cannot be undone.",
@@ -143,21 +189,28 @@ class PresetsTab(QWidget):
             self, "Import Preset", "", "JSON Files (*.json)"
         )
         if path:
-            name = None  # Use filename
+            name = Path(path).stem
+            if name in self.cfg.list_presets():
+                reply = QMessageBox.question(
+                    self, "Import Preset", f"A preset named '{name}' already exists. Replace it?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
             try:
                 self.cfg.import_preset(path, name)
-            except OSError as e:
+            except (OSError, ValueError) as e:
                 QMessageBox.warning(self, "Import Preset", f"Could not import preset:\n{e}")
                 return
             self._refresh_list()
-            QMessageBox.information(self, "Imported", "Preset imported successfully.")
+            QMessageBox.information(self, "Import Preset",
+                                    f"Imported as '{name}'. Load it to use it.")
 
     def _export_preset(self):
-        item = self.preset_list.currentItem()
-        if not item:
-            QMessageBox.warning(self, "Export", "Select a preset to export.")
+        name = self._selected_name()
+        if not name:
+            QMessageBox.information(self, "Export Preset", "Select a preset to export.")
             return
-        name = item.text()
         path, _ = QFileDialog.getSaveFileName(
             self, "Export Preset", f"{name}.json", "JSON Files (*.json)"
         )
@@ -167,4 +220,8 @@ class PresetsTab(QWidget):
             except OSError as e:
                 QMessageBox.warning(self, "Export Preset", f"Could not export preset:\n{e}")
                 return
-            QMessageBox.information(self, "Exported", f"Preset '{name}' exported.")
+            QMessageBox.information(
+                self, "Exported",
+                f"Preset '{name}' exported. Passwords, tokens and webhook URLs are left out, "
+                "so it's safe to share; whoever loads it keeps their own.",
+            )
